@@ -233,8 +233,11 @@ namespace pystencils::runtime::rvv
      * The Philox kernels in bits/philox_rand.h work on full `vuint32m1_t` registers
      * (`vsetvlmax_e32m1()` lanes), which matches our float vectors at LMUL 1 (the code
      * generator allows random numbers only there).
+     *
+     * The results are put together with `__riscv_vcreate_*`, which Clang has only from version 18 (GCC from 14).
+     * For older Clang this part is left out: kernels with random numbers do not compile there, all others do.
      */
-
+#if !defined(__clang__) || __clang_major__ >= 18
     namespace random
     {
         template <typename Idx>
@@ -277,5 +280,6 @@ namespace pystencils::runtime::rvv
             return __riscv_vcreate_v_f64m1x2(r0, r1);
         }
     } // namespace random
+#endif
 
 } // namespace pystencils::runtime::rvv
