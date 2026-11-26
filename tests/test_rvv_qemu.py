@@ -1,0 +1,147 @@
+"""RISC-V vector kernels (`rvv` and `rvv_ext`) run under QEMU user-mode emulation, on any host.
+
+Each kernel is generated for an RVV instruction set, cross-compiled with ``riscv64-linux-gnu-g++ -static`` and run
+under ``qemu-riscv64 -cpu rv64,v=true,vlen=<N>``. Its outputs are compared with the same kernel generated without
+vectorization and run through the JIT on the host. This checks what reading the generated code cannot: that every
+lane is computed and written exactly once, at every vector length.
+
+The fields have fixed shapes, so the kernels take only data pointers: the C++ program embeds the inputs as hex
+literals and prints every array after the call.
+
+Skipped without ``qemu-riscv64`` or the cross compiler.
+"""
+
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+import sympy as sp
+
+import pystencils as ps
+from pystencils.backends.cbackend import get_headers
+from pystencils.include import get_pystencils_include_path
+
+CXX = shutil.which("riscv64-linux-gnu-g++")
+QEMU = shutil.which("qemu-riscv64")
+pytestmark = pytest.mark.skipif(CXX is None or QEMU is None, reason="needs qemu-riscv64 and riscv64-linux-gnu-g++")
+
+SHAPE = (5, 23)  # odd inner extent: the last vector of every row is a partial one
+SENTINEL = -7.0  # initial value of the output fields: cells a kernel must not write keep it
+
+
+def kernels():
+    """name -> (assignments, data type of the kernel's numbers)"""
+    a, b = ps.fields(f"a, b: float64[{SHAPE[0]}, {SHAPE[1]}]")
+    s, t = ps.fields(f"s, t: float32[{SHAPE[0]}, {SHAPE[1]}]")
+    return {
+        "stencil64": ([ps.Assignment(b.center, 2 * a.center + a[1, 0] - a[0, -1] * a[-1, 0])], "float64"),
+        "stencil32": ([ps.Assignment(t.center, sp.sqrt(sp.Abs(s.center)) + 3 * s[0, 1] - s[0, -1] / 5)], "float32"),
+        "select64": ([ps.Assignment(b.center, sp.Piecewise((a.center, a.center > a[0, 1]), (a[0, 1], True)))],
+                     "float64"),
+    }
+
+
+def inputs():
+    """Initial values of the arrays, by kernel parameter name."""
+    rng = np.random.default_rng(7)
+    return {
+        "_data_a": rng.uniform(-2, 2, SHAPE),
+        "_data_s": rng.uniform(-2, 2, SHAPE).astype(np.float32),
+        "_data_b": np.full(SHAPE, SENTINEL),
+        "_data_t": np.full(SHAPE, SENTINEL, dtype=np.float32),
+    }
+
+
+def create(name, instruction_set):
+    assignments, dtype = kernels()[name]
+    vec = None if instruction_set is None else {"instruction_set": instruction_set, "assume_inner_stride_one": True}
+    config = ps.CreateKernelConfig(data_type=dtype, default_number_float=dtype, cpu_vectorize_info=vec,
+                                   function_name=name)
+    return ps.create_kernel(assignments, config=config)
+
+
+def host_reference(name):
+    """The arrays after running the kernel without vectorization on the host."""
+    ast = create(name, None)
+    arrays = {p.symbol.name: inputs()[p.symbol.name] for p in ast.get_parameters()}
+    ast.compile()(**{n.removeprefix("_data_"): arr for n, arr in arrays.items()})
+    return arrays
+
+
+def program(instruction_set):
+    """C++ program that runs every kernel once and prints all its arrays in hex."""
+    headers, functions, main = set(), [], []
+    for name in kernels():
+        ast = create(name, instruction_set)
+        headers |= get_headers(ast)
+        functions.append(ps.get_code_str(ast))
+        params = [p.symbol.name for p in ast.get_parameters()]
+        for p in params:
+            arr = inputs()[p]
+            ctype = "double" if arr.dtype == np.float64 else "float"
+            values = ", ".join(float(x).hex() for x in arr.ravel())
+            main.append(f"static {ctype} {name}{p}[{arr.size}] = {{{values}}};")
+        main.append(f"{name}({', '.join(name + p for p in params)});")
+        for p in params:
+            main.append(f'for (int i = 0; i < {inputs()[p].size}; ++i) '
+                        f'printf("{name} {p} %d %a\\n", i, (double) {name}{p}[i]);')
+    lines = ["#include <cstdint>", "#include <cstddef>", "#include <cstdio>", "#include <cmath>"]
+    lines += [f"#include {h}" for h in sorted(headers)]
+    lines += ["#define RESTRICT __restrict__", "#define FUNC_PREFIX static"]
+    return "\n".join(lines + functions + ["int main()", "{"] + main + ["return 0;", "}"])
+
+
+def run(source, march, vlen, exe):
+    cmd = [CXX, "-std=c++17", "-O2", "-static", march, f"-I{get_pystencils_include_path()}",
+           "-x", "c++", "-", "-o", str(exe)]
+    built = subprocess.run(cmd, input=source, capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    ran = subprocess.run([QEMU, "-cpu", f"rv64,v=true,vlen={vlen}", str(exe)],
+                         capture_output=True, text=True, timeout=120)
+    assert ran.returncode == 0, ran.stderr
+    values = {}
+    for line in ran.stdout.splitlines():
+        name, param, idx, val = line.split()
+        values.setdefault((name, param), {})[int(idx)] = float.fromhex(val)
+    return values
+
+
+#   (instruction set, -march, VLEN of the emulated machine). Vector-length agnostic code must be right at every
+#   VLEN; vector-length specific code (vls<N>) on machines with VLEN >= N.
+VLA = ["rvv", "rvv_ext", "rvv_ext-vf", "rvv_ext-fma", "rvv_ext-vf-fma", "rvv_ext-pf128", "rvv_ext-m2",
+       "rvv_ext-m4-vf-fma-pf128"]
+CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512)] + [
+    ("rvv_ext-vls128", "-march=rv64gcv_zvl128b", 128),
+    ("rvv_ext-vls128", "-march=rv64gcv_zvl128b", 256),
+    ("rvv_ext-vls256", "-march=rv64gcv_zvl256b", 256),
+    ("rvv_ext-vls256-m2-vf-fma-pf128", "-march=rv64gcv_zvl256b", 256),
+]
+
+
+@pytest.mark.parametrize("instruction_set, march, vlen", CASES)
+def test_kernels_under_qemu(tmp_path, instruction_set, march, vlen):
+    got = run(program(instruction_set), march, vlen, tmp_path / "kernels")
+    for name in kernels():
+        for param, expected in host_reference(name).items():
+            actual = np.array([got[(name, param)][i] for i in range(expected.size)], dtype=expected.dtype)
+            actual = actual.reshape(expected.shape)
+            #   Same cells written (the sentinel survives elsewhere), same values up to rounding (FMA rounds once)
+            rtol = 1e-12 if expected.dtype == np.float64 else 1e-5
+            np.testing.assert_array_equal(actual == SENTINEL, expected == SENTINEL, err_msg=f"{name} {param}")
+            np.testing.assert_allclose(actual, expected, rtol=rtol, atol=1e-12, err_msg=f"{name} {param}")
+
+
+def test_rvv_ext_without_options_is_rvv():
+    """The baseline of every rvv_ext measurement: without options, rvv_ext prints exactly upstream's code."""
+    for name in kernels():
+        assert ps.get_code_str(create(name, "rvv_ext")) == ps.get_code_str(create(name, "rvv"))
+
+
+def test_vls256_refuses_vlen128_flags(tmp_path):
+    source = program("rvv_ext-vls256")
+    cmd = [CXX, "-std=c++17", "-march=rv64gcv_zvl128b", f"-I{get_pystencils_include_path()}", "-x", "c++", "-",
+           "-o", str(tmp_path / "x")]
+    built = subprocess.run(cmd, input=source, capture_output=True, text=True)
+    assert built.returncode != 0
+    assert "need -march=rv64gcv_zvl256b" in built.stderr

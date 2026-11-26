@@ -9,6 +9,7 @@ from pystencils.backends.x86_instruction_sets import get_vector_instruction_set_
 from pystencils.backends.arm_instruction_sets import get_vector_instruction_set_arm
 from pystencils.backends.ppc_instruction_sets import get_vector_instruction_set_ppc
 from pystencils.backends.riscv_instruction_sets import get_vector_instruction_set_riscv
+from pystencils.backends.riscv_ext_instruction_sets import get_vector_instruction_set_riscv_ext
 from pystencils.cache import memorycache
 from pystencils.typing import numpy_name_to_c
 
@@ -28,6 +29,8 @@ def get_vector_instruction_set(data_type='double', instruction_set='avx'):
         return get_vector_instruction_set_ppc(type_name, instruction_set)
     elif instruction_set in ['rvv']:
         return get_vector_instruction_set_riscv(type_name, instruction_set)
+    elif instruction_set.startswith('rvv_ext'):
+        return get_vector_instruction_set_riscv_ext(type_name, instruction_set)
     else:
         return get_vector_instruction_set_x86(type_name, instruction_set)
 
