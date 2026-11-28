@@ -456,8 +456,8 @@ def recursive_collect(expr, symbols, order_by_occurences=False):
                              most often in the expression.
     """
     if order_by_occurences:
-        symbols = list(expr.atoms(sp.Symbol) & set(symbols))
-        symbols = sorted(symbols, key=expr.count, reverse=True)
+        # Ties broken by name: the set's order changes from process to process (hashes), and so would the result
+        symbols = sorted(expr.atoms(sp.Symbol) & set(symbols), key=lambda s: (-expr.count(s), s.name))
     if len(symbols) == 0:
         return expr
     symbol = symbols[0]

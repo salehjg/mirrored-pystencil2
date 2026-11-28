@@ -193,7 +193,9 @@ def add_subexpressions_for_field_reads(ac, subexpressions=True, main_assignments
         return ac
 
     substitutions = dict()
-    for fa in field_reads:
+    # In a fixed order: a set's order follows the hashes, which change from process to process (string hashing is
+    # randomized), and the order decides the names and the order of the new subexpressions
+    for fa in sorted(field_reads, key=lambda fa: fa.name):
         lhs = next(ac.subexpression_symbol_generator)
         if data_type is not None:
             substitutions.update({fa: TypedSymbol(lhs.name, data_type)})
