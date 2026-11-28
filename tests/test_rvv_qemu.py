@@ -1,5 +1,5 @@
-"""RISC-V vector kernels (`rvv.lgcy`, pystencils' own `rvv`, and our `rvv.our1`) run under QEMU user-mode emulation,
-on any host.
+"""RISC-V vector kernels (`rvv.lgcy`, pystencils' own `rvv`, and our `rvv.our1` and `rvv.our2`) run under QEMU
+user-mode emulation, on any host.
 
 Each kernel is generated for an RVV instruction set, cross-compiled with ``riscv64-linux-gnu-g++ -static`` and run
 under ``qemu-riscv64 -cpu rv64,v=true,vlen=<N>``. Its outputs are compared with the same kernel generated without
@@ -27,7 +27,11 @@ CXX = shutil.which("riscv64-linux-gnu-g++")
 QEMU = shutil.which("qemu-riscv64")
 pytestmark = pytest.mark.skipif(CXX is None or QEMU is None, reason="needs qemu-riscv64 and riscv64-linux-gnu-g++")
 
-SHAPE = (5, 23)  # odd inner extent: the last vector of every row is a partial one
+# Odd inner extent: the last vector of every row is a partial one. Longer than the widest fixed-width vector
+# (32 float32 lanes at VLEN 1024): for a row that is known at compile time to be shorter than a fixed vector width,
+# pystencils 1.4's vectorizer emits one full vector iteration and no remainder loop (rows of waLBerla's kernels
+# have run-time lengths and get a remainder loop).
+SHAPE = (5, 71)
 SENTINEL = -7.0  # initial value of the output fields: cells a kernel must not write keep it
 
 
@@ -94,7 +98,7 @@ def program(instruction_set):
 
 
 def run(source, march, vlen, exe):
-    cmd = [CXX, "-std=c++17", "-O2", "-static", march, f"-I{get_pystencils_include_path()}",
+    cmd = [CXX, "-std=c++17", "-O2", "-static", *march.split(), f"-I{get_pystencils_include_path()}",
            "-x", "c++", "-", "-o", str(exe)]
     built = subprocess.run(cmd, input=source, capture_output=True, text=True)
     assert built.returncode == 0, built.stderr
@@ -108,8 +112,9 @@ def run(source, march, vlen, exe):
     return values
 
 
-#   (instruction set, -march, VLEN of the emulated machine). Vector-length agnostic code must be right at every
-#   VLEN; vector-length specific code (vls<N>) on machines with VLEN >= N.
+#   (instruction set, compiler flags, VLEN of the emulated machine). Vector-length agnostic code must be right at
+#   every VLEN; rvv.our1's vector-length specific code (vls<N>) on machines with VLEN >= N; rvv.our2 (always vls<N>,
+#   fixed-size types, -mrvv-vector-bits=zvl) where VLEN is exactly N.
 VLA = ["rvv.lgcy", "rvv.our1", "rvv.our1-vf", "rvv.our1-fma", "rvv.our1-vf-fma", "rvv.our1-pf128", "rvv.our1-m2",
        "rvv.our1-m4-vf-fma-pf128"]
 CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512)] + [
@@ -117,7 +122,8 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     ("rvv.our1-vls128", "-march=rv64gcv_zvl128b", 256),
     ("rvv.our1-vls256", "-march=rv64gcv_zvl256b", 256),
     ("rvv.our1-vls256-m2-vf-fma-pf128", "-march=rv64gcv_zvl256b", 256),
-]
+] + [(f"rvv.our2-vls{n}{pf}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
+     for n in (128, 256, 512, 1024) for pf in ("", "-pf128")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -148,3 +154,31 @@ def test_vls256_refuses_vlen128_flags(tmp_path):
     built = subprocess.run(cmd, input=source, capture_output=True, text=True)
     assert built.returncode != 0
     assert "need -march=rv64gcv_zvl256b" in built.stderr
+
+
+def test_our2_arithmetic_is_c_operators():
+    """rvv.our2 leaves + - * / to the compiler: no arithmetic intrinsic, the fixed-size types instead."""
+    for name, (_, dtype) in kernels().items():
+        code = ps.get_code_str(create(name, "rvv.our2-vls256"))
+        assert not any(f"__riscv_vf{op}_" in code for op in ("add", "sub", "mul", "div", "macc", "rsub")), name
+        assert ("rvv_our2_f64" if dtype == "float64" else "rvv_our2_f32") in code, name
+
+
+def test_our2_names():
+    from pystencils.backends.riscv_our2_instruction_sets import parse_options
+    assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64}
+    for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
+        with pytest.raises(ValueError):
+            parse_options(wrong)
+
+
+@pytest.mark.parametrize("flags, message", [
+    ("-march=rv64gcv_zvl128b -mrvv-vector-bits=zvl", "need VLEN 256"),     # another fixed VLEN
+    ("-march=rv64gcv_zvl256b", "rvv_our2_needs_flag_mrvv_vector_bits_zvl"),  # no fixed-size types
+])
+def test_our2_vls256_refuses_wrong_flags(tmp_path, flags, message):
+    cmd = [CXX, "-std=c++17", *flags.split(), f"-I{get_pystencils_include_path()}", "-x", "c++", "-",
+           "-o", str(tmp_path / "x")]
+    built = subprocess.run(cmd, input=program("rvv.our2-vls256"), capture_output=True, text=True)
+    assert built.returncode != 0
+    assert message in built.stderr

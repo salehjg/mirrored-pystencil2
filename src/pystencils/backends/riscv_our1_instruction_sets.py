@@ -118,7 +118,11 @@ class _Operator(_Template):
 
 
 def get_vector_instruction_set_riscv_our1(data_type='double', instruction_set='rvv.our1'):
-    options = parse_options(instruction_set)
+    return instruction_set_for(data_type, parse_options(instruction_set))
+
+
+def instruction_set_for(data_type, options):
+    """The templates for options as parse_options returns them; rvv.our2 builds on them with other VLENs too."""
     vlen, lmul = options['vlen'], options['lmul']
 
     bits = {'double': 64,
