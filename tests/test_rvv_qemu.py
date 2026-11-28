@@ -1,4 +1,5 @@
-"""RISC-V vector kernels (`rvv` and `rvv_ext`) run under QEMU user-mode emulation, on any host.
+"""RISC-V vector kernels (`rvv.lgcy`, pystencils' own `rvv`, and our `rvv.our1`) run under QEMU user-mode emulation,
+on any host.
 
 Each kernel is generated for an RVV instruction set, cross-compiled with ``riscv64-linux-gnu-g++ -static`` and run
 under ``qemu-riscv64 -cpu rv64,v=true,vlen=<N>``. Its outputs are compared with the same kernel generated without
@@ -109,13 +110,13 @@ def run(source, march, vlen, exe):
 
 #   (instruction set, -march, VLEN of the emulated machine). Vector-length agnostic code must be right at every
 #   VLEN; vector-length specific code (vls<N>) on machines with VLEN >= N.
-VLA = ["rvv", "rvv_ext", "rvv_ext-vf", "rvv_ext-fma", "rvv_ext-vf-fma", "rvv_ext-pf128", "rvv_ext-m2",
-       "rvv_ext-m4-vf-fma-pf128"]
+VLA = ["rvv.lgcy", "rvv.our1", "rvv.our1-vf", "rvv.our1-fma", "rvv.our1-vf-fma", "rvv.our1-pf128", "rvv.our1-m2",
+       "rvv.our1-m4-vf-fma-pf128"]
 CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512)] + [
-    ("rvv_ext-vls128", "-march=rv64gcv_zvl128b", 128),
-    ("rvv_ext-vls128", "-march=rv64gcv_zvl128b", 256),
-    ("rvv_ext-vls256", "-march=rv64gcv_zvl256b", 256),
-    ("rvv_ext-vls256-m2-vf-fma-pf128", "-march=rv64gcv_zvl256b", 256),
+    ("rvv.our1-vls128", "-march=rv64gcv_zvl128b", 128),
+    ("rvv.our1-vls128", "-march=rv64gcv_zvl128b", 256),
+    ("rvv.our1-vls256", "-march=rv64gcv_zvl256b", 256),
+    ("rvv.our1-vls256-m2-vf-fma-pf128", "-march=rv64gcv_zvl256b", 256),
 ]
 
 
@@ -132,14 +133,16 @@ def test_kernels_under_qemu(tmp_path, instruction_set, march, vlen):
             np.testing.assert_allclose(actual, expected, rtol=rtol, atol=1e-12, err_msg=f"{name} {param}")
 
 
-def test_rvv_ext_without_options_is_rvv():
-    """The baseline of every rvv_ext measurement: without options, rvv_ext prints exactly upstream's code."""
+def test_our1_without_options_is_lgcy():
+    """The baseline of every rvv.our1 measurement: without options, rvv.our1 prints exactly pystencils' own code,
+    and rvv.lgcy is only another name for pystencils' rvv."""
     for name in kernels():
-        assert ps.get_code_str(create(name, "rvv_ext")) == ps.get_code_str(create(name, "rvv"))
+        assert ps.get_code_str(create(name, "rvv.lgcy")) == ps.get_code_str(create(name, "rvv"))
+        assert ps.get_code_str(create(name, "rvv.our1")) == ps.get_code_str(create(name, "rvv"))
 
 
 def test_vls256_refuses_vlen128_flags(tmp_path):
-    source = program("rvv_ext-vls256")
+    source = program("rvv.our1-vls256")
     cmd = [CXX, "-std=c++17", "-march=rv64gcv_zvl128b", f"-I{get_pystencils_include_path()}", "-x", "c++", "-",
            "-o", str(tmp_path / "x")]
     built = subprocess.run(cmd, input=source, capture_output=True, text=True)

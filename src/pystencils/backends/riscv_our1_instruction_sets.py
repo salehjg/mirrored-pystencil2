@@ -1,8 +1,9 @@
-"""``rvv_ext``: a copy of the ``rvv`` instruction set (riscv_instruction_sets.py) with optional extras.
+"""``rvv.our1``: our experimental RVV backend 1, a copy of pystencils' own ``rvv`` (riscv_instruction_sets.py) with
+optional extras. Names (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
 
-The upstream ``rvv`` set stays as it is, so both can be generated and benchmarked side by side. Without options,
-``rvv_ext`` produces exactly the code of ``rvv``. Options are appended to the name, separated by ``-``, in the way
-``sve256`` names a fixed vector width (e.g. ``rvv_ext-vls256-vf-fma-pf128``):
+pystencils' ``rvv`` stays as it is, so both can be generated and benchmarked side by side. Without options,
+``rvv.our1`` produces exactly the code of ``rvv.lgcy``. Options are appended to the name, separated by ``-``, in the
+way ``sve256`` names a fixed vector width (e.g. ``rvv.our1-vls256-vf-fma-pf128``):
 
   ``vls128``, ``vls256``  vector-length specific code for VLEN 128 or 256: every intrinsic gets the full lane count,
                           a scalar loop does the remainder, and a header refuses to compile unless ``-march`` promises
@@ -26,10 +27,10 @@ from pystencils.typing import CFunction
 
 
 def parse_options(instruction_set):
-    """``'rvv_ext-vls256-fma'`` -> ``{'vlen': 256, 'lmul': 1, 'vf': False, 'fma': True, 'prefetch': None}``"""
+    """``'rvv.our1-vls256-fma'`` -> ``{'vlen': 256, 'lmul': 1, 'vf': False, 'fma': True, 'prefetch': None}``"""
     name, *tokens = instruction_set.split('-')
-    if name != 'rvv_ext':
-        raise ValueError(f"not an rvv_ext instruction set: {instruction_set}")
+    if name != 'rvv.our1':
+        raise ValueError(f"not an rvv.our1 instruction set: {instruction_set}")
     options = {'vlen': None, 'lmul': 1, 'vf': False, 'fma': False, 'prefetch': None}
     for token in tokens:
         if token in ('vls128', 'vls256'):
@@ -116,7 +117,7 @@ class _Operator(_Template):
         return None
 
 
-def get_vector_instruction_set_riscv_ext(data_type='double', instruction_set='rvv_ext'):
+def get_vector_instruction_set_riscv_our1(data_type='double', instruction_set='rvv.our1'):
     options = parse_options(instruction_set)
     vlen, lmul = options['vlen'], options['lmul']
 
@@ -219,15 +220,15 @@ def get_vector_instruction_set_riscv_ext(data_type='double', instruction_set='rv
     #   ---- Options beyond rvv ----
 
     if vlen is not None:
-        result['headers'].append(f'"riscv_v_ext_vls{vlen}.h"')  # refuses to compile without zvl<VLEN>b
+        result['headers'].append(f'"rvv_our1_vls{vlen}.h"')  # refuses to compile without zvl<VLEN>b
 
     if options['prefetch'] is not None:
-        result['headers'].append('"riscv_v_ext_prefetch.h"')
+        result['headers'].append('"rvv_our1_prefetch.h"')
         distance = options['prefetch']
         for load in ('loadU', 'loadS'):
-            result[load] = f'(rvv_ext_prefetch_read({{0}}, {distance}), {result[load]})'
+            result[load] = f'(rvv_our1_prefetch_read({{0}}, {distance}), {result[load]})'
         for store in ('storeU', 'storeS', 'maskStoreU', 'maskStoreS'):
-            result[store] = f'(rvv_ext_prefetch_write({{0}}, {distance}), {result[store]})'
+            result[store] = f'(rvv_our1_prefetch_write({{0}}, {distance}), {result[store]})'
 
     if options['vf'] or options['fma']:
         forms = {}

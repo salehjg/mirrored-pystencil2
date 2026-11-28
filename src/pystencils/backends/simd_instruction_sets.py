@@ -9,7 +9,7 @@ from pystencils.backends.x86_instruction_sets import get_vector_instruction_set_
 from pystencils.backends.arm_instruction_sets import get_vector_instruction_set_arm
 from pystencils.backends.ppc_instruction_sets import get_vector_instruction_set_ppc
 from pystencils.backends.riscv_instruction_sets import get_vector_instruction_set_riscv
-from pystencils.backends.riscv_ext_instruction_sets import get_vector_instruction_set_riscv_ext
+from pystencils.backends.riscv_our1_instruction_sets import get_vector_instruction_set_riscv_our1
 from pystencils.cache import memorycache
 from pystencils.typing import numpy_name_to_c
 
@@ -23,14 +23,18 @@ def get_vector_instruction_set(data_type='double', instruction_set='avx'):
 
     type_name = numpy_name_to_c(np.dtype(data_type).name)
 
+    # walberla-rvv-support: '<isa>.lgcy' is pystencils' own <isa> (this legacy 1.4 stack's), named explicitly;
+    # '<isa>.our<N>[-<option>...]' is our experimental backend N for <isa>
+    if instruction_set.endswith('.lgcy'):
+        instruction_set = instruction_set[:-len('.lgcy')]
     if instruction_set in ['neon', 'sme'] or instruction_set.startswith('sve'):
         return get_vector_instruction_set_arm(type_name, instruction_set)
     elif instruction_set in ['vsx']:
         return get_vector_instruction_set_ppc(type_name, instruction_set)
     elif instruction_set in ['rvv']:
         return get_vector_instruction_set_riscv(type_name, instruction_set)
-    elif instruction_set.startswith('rvv_ext'):
-        return get_vector_instruction_set_riscv_ext(type_name, instruction_set)
+    elif instruction_set.split('-')[0] == 'rvv.our1':
+        return get_vector_instruction_set_riscv_our1(type_name, instruction_set)
     else:
         return get_vector_instruction_set_x86(type_name, instruction_set)
 
