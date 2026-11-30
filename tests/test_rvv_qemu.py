@@ -39,11 +39,20 @@ def kernels():
     """name -> (assignments, data type of the kernel's numbers)"""
     a, b = ps.fields(f"a, b: float64[{SHAPE[0]}, {SHAPE[1]}]")
     s, t = ps.fields(f"s, t: float32[{SHAPE[0]}, {SHAPE[1]}]")
+    w, v = sp.symbols("w v")  # scalars computed in the kernel: their splats are a symbol's, not a number's
     return {
         "stencil64": ([ps.Assignment(b.center, 2 * a.center + a[1, 0] - a[0, -1] * a[-1, 0])], "float64"),
         "stencil32": ([ps.Assignment(t.center, sp.sqrt(sp.Abs(s.center)) + 3 * s[0, 1] - s[0, -1] / 5)], "float32"),
         "select64": ([ps.Assignment(b.center, sp.Piecewise((a.center, a.center > a[0, 1]), (a[0, 1], True)))],
                      "float64"),
+        # scalar operands with every sign (rvv.our2's vfs: .vf forms, fused, negations taken up)
+        "signs64": ([ps.Assignment(w, 0.3),
+                     ps.Assignment(b.center, a.center + 0.5 * a[1, 0] - (0.75 * a[0, -1] - a[0, 1]) * a[-1, 0]
+                                   + (-a[1, 0] - w * a[0, 1]) * (2 - a.center) - a[0, -1] / 7
+                                   + w / (w * a[-1, 0] ** 2 + 2))], "float64"),
+        "signs32": ([ps.Assignment(v, 1.25),
+                     ps.Assignment(t.center, -(0.25 * s[0, 1] - s.center) * s[0, -1] * (3 - s[1, 0] * v)
+                                   + (s.center - v) / ((-s[-1, 0] - 1.5 * s[0, 1] * v) ** 2 + 1))], "float32"),
     }
 
 
@@ -125,7 +134,9 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
 ] + [(f"rvv.our2-vls{n}{pf}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
      for n in (128, 256, 512, 1024) for pf in ("", "-pf128")] + [
     (f"rvv.our2-vls{n}-pf{d}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-    for n in (128, 256) for d, o in ((128, "-pfl"), (128, "-pfo"), (64, "-pfl-pfo"), (2016, "-pfl-pfo"))]
+    for n in (128, 256) for d, o in ((128, "-pfl"), (128, "-pfo"), (64, "-pfl-pfo"), (2016, "-pfl-pfo"))] + [
+    (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
+    for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -174,13 +185,47 @@ def test_our2_prefetch_options():
     assert "rvv_our2_prefetch_read(" in code and "rvv_our2_prefetch_write(" in code and "rvv_our1_prefetch" not in code
 
 
+def test_our2_vfs_signs():
+    """vfs: the .vf form for every sign of accumulator and product, a factor -1 taken up, never a -1 scalar"""
+    from pystencils.backends.riscv_our2_instruction_sets import get_vector_instruction_set_riscv_our2
+    ops = get_vector_instruction_set_riscv_our2("double", "rvv.our2-vls128-vfs")
+    splat, minus = ops["makeVecConst"].format("0.5"), ops["makeVecConst"].format("-1.0")
+    neg_acc = ops["*"].format(minus, "acc")
+    product = ops["*"].format("x", splat)
+    neg_product = ops["*"].format(minus, product)
+
+    def form(code):
+        return code.split("__riscv_")[1].split("(")[0]
+    assert form(product) == "vfmul_vf_f64m1"
+    assert form(ops["+"].format("acc", product)) == "vfmacc_vf_f64m1"    # acc + 0.5 x
+    assert form(ops["-"].format("acc", product)) == "vfnmsac_vf_f64m1"   # acc - 0.5 x
+    assert form(ops["-"].format(product, "acc")) == "vfmsac_vf_f64m1"    # 0.5 x - acc
+    assert form(ops["-"].format(neg_acc, product)) == "vfnmacc_vf_f64m1"  # -acc - 0.5 x
+    assert form(ops["+"].format(neg_acc, product)) == "vfmsac_vf_f64m1"   # -acc + 0.5 x
+    assert form(ops["+"].format("acc", neg_product)) == "vfnmsac_vf_f64m1"  # acc + (-(0.5 x))
+    assert form(ops["-"].format(neg_acc, neg_product)) == "vfmsac_vf_f64m1"  # -acc - (-(0.5 x))
+    assert form(ops["-"].format(splat, "x")) == "vfrsub_vf_f64m1"         # 0.5 - x
+    assert form(ops["+"].format(ops["*"].format(minus, "x"), splat)) == "vfrsub_vf_f64m1"  # -x + 0.5
+    assert form(ops["+"].format("x", ops["*"].format(minus, splat))) == "vfadd_vf_f64m1"  # x + (-0.5)
+    assert ", -0.5, " in ops["+"].format("x", ops["*"].format(minus, splat))
+    assert form(ops["/"].format(splat, "x")) == "vfrdiv_vf_f64m1"        # 0.5 / x
+    assert ops["*"].format(minus, neg_acc) == "acc"                      # -(-acc)
+    code = "".join(ps.get_code_str(create(name, "rvv.our2-vls128-vfs")) for name in kernels())
+    assert "-1.0" not in code and "vfmacc_vf" in code and "vfrsub_vf" in code
+    kreg = "".join(ps.get_code_str(create(name, "rvv.our2-vls128-vfs-kreg")) for name in kernels())
+    assert "rvv_our2_kreg(0.5)" in kreg and "rvv_our2_kreg(w)" not in kreg
+
+
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    off = {"pfl": False, "pfo": False}
+    off = {"pfl": False, "pfo": False, "vfs": False, "kreg": False}
     assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
-    assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, "pfl": True, "pfo": True}
+    assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, **off, "pfl": True,
+                                                             "pfo": True}
+    assert parse_options("rvv.our2-vls128-vfs-kreg") == {"vlen": 128, "prefetch": None, **off, "vfs": True,
+                                                         "kreg": True}
     for wrong in ("rvv.our2-vls128-pfl", "rvv.our2-vls128-pfo", "rvv.our2-vls128-pf100-pfo",
-                  "rvv.our2-vls128-pf2048-pfo"):
+                  "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi"):
         with pytest.raises(ValueError):
             parse_options(wrong)
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
