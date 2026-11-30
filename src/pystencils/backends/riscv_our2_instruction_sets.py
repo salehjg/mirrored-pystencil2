@@ -1,6 +1,6 @@
 """``rvv.our2``: our experimental RVV backend 2, vector-length specific only, with fixed-size vector types.
 
-Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg]][-late][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024 (required);
+Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg]][-late][-vfs[-kreg][-rcp]]`` with N = 128, 256, 512 or 1024 (required);
 LMUL is 1. Names
 (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
 
@@ -29,6 +29,12 @@ Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate
   ``kreg``   with ``vfs``: a number given to a ``.vf`` intrinsic as ``rvv_our2_kreg(<number>)``
              (``rvv_our2_kreg.h``), opaque to the compiler, so that it stays in a floating-point register instead
              of being loaded from the constant pool before each use (GCC 14 in large loops).
+  ``rcp``    with ``vfs``: a scalar divided by a vector (``s / x``, in LBM kernels mostly ``1 / x``) as ``s`` times
+             ``rvv_our2_rcp_f32/f64(x)`` (``rvv_our2_rcp.h``): ``vfrec7`` (7 bits) and fused Newton steps, two for
+             float, three for double, instead of ``vfrdiv``. The divider is not pipelined (monte3: 12 cycles per
+             float division, 20 per double), the estimate and the steps are (notes12 I09); about 1 ulp from the
+             division, and like it no number for ``x = 0`` that survives arithmetic (NaN where the division's infinity
+             meets a zero anyway).
 
 Vectors have the RVV types with ``riscv_rvv_vector_bits`` (``rvv_our2.h``), so ``+ - * /`` are plain C operators:
 the compiler fuses, folds and schedules the arithmetic itself, which ``rvv.our1`` has to do by hand (its ``vf`` and
@@ -157,6 +163,11 @@ class _ScalarOperand(_Template):
         if self.scalar(b) is not None:
             return self.call('vfdiv_vf', a, self.scalar(b))
         if self.scalar(a) is not None:
+            if self.t['rcp']:  # s / b as s * (1 / b), 1 / b from the estimate and Newton steps
+                reciprocal = f'rvv_our2_rcp_{self.t["suffix"][:3]}({b})'
+                if _number(self.scalar(a)) == 1.0:
+                    return reciprocal
+                return self.call('vfmul_vf', reciprocal, self.scalar(a))
             return self.call('vfrdiv_vf', b, self.scalar(a))
         return f'({a}) / ({b})'
 
@@ -167,17 +178,17 @@ def parse_options(instruction_set):
     if name != 'rvv.our2':
         raise ValueError(f"not an rvv.our2 instruction set: {instruction_set}")
     options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'pfg': False, 'late': False, 'vfs': False,
-               'kreg': False}
+               'kreg': False, 'rcp': False}
     for token in tokens:
         if token.startswith('vls') and token[3:].isdigit() and int(token[3:]) in VLENS:
             options['vlen'] = int(token[3:])
         elif token.startswith('pf') and token[2:].isdigit() and int(token[2:]) > 0:
             options['prefetch'] = int(token[2:])
-        elif token in ('pfl', 'pfo', 'pfg', 'late', 'vfs', 'kreg'):
+        elif token in ('pfl', 'pfo', 'pfg', 'late', 'vfs', 'kreg', 'rcp'):
             options[token] = True
         else:
             raise ValueError(f"unknown option '{token}' in instruction set {instruction_set} (rvv.our2 takes "
-                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, late, vfs and kreg)")
+                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, late, vfs, kreg and rcp)")
     if options['vlen'] is None:
         raise ValueError(f"{instruction_set}: rvv.our2 is vector-length specific, its name needs vls<N>")
     if (options['pfl'] or options['pfo']) and not options['prefetch']:
@@ -189,6 +200,8 @@ def parse_options(instruction_set):
         raise ValueError(f"{instruction_set}: pfg gathers the hints of pf<bytes>-pfl-pfo, which it needs")
     if options['kreg'] and not options['vfs']:
         raise ValueError(f"{instruction_set}: kreg changes the numbers of vfs, which is missing")
+    if options['rcp'] and not options['vfs']:
+        raise ValueError(f"{instruction_set}: rcp changes the divisions of vfs, which is missing")
     return options
 
 
@@ -304,13 +317,15 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     result['makeVecConst'] = f'(({{0}}) - ({vector}){{{{}}}})'
     if options['vfs']:
         bits = {'float': 32, 'double': 64}[data_type]
-        t = {'vector': vector, 'suffix': f'f{bits}m1', 'vl': options['vlen'] // bits}
+        t = {'vector': vector, 'suffix': f'f{bits}m1', 'vl': options['vlen'] // bits, 'rcp': options['rcp']}
         tables = ({}, {}, {})  # splats, negations, products: shared by the splat and the four operators
         result['makeVecConst'] = _Splat(result['makeVecConst'], tables[0])
         for op in '+-*/':
             result[op] = _ScalarOperand(op, t, options['kreg'], tables)
         if options['kreg']:
             result['headers'].append('"rvv_our2_kreg.h"')
+        if options['rcp']:
+            result['headers'].append('"rvv_our2_rcp.h"')
     for key in ('loadU', 'loadA', 'loadS', 'sqrt', 'abs', 'blendv'):
         if key in result:
             result[key] = f'(({vector})({result[key]}))'
