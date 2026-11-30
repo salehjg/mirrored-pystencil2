@@ -123,7 +123,9 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     ("rvv.our1-vls256", "-march=rv64gcv_zvl256b", 256),
     ("rvv.our1-vls256-m2-vf-fma-pf128", "-march=rv64gcv_zvl256b", 256),
 ] + [(f"rvv.our2-vls{n}{pf}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-     for n in (128, 256, 512, 1024) for pf in ("", "-pf128")]
+     for n in (128, 256, 512, 1024) for pf in ("", "-pf128")] + [
+    (f"rvv.our2-vls{n}-pf{d}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
+    for n in (128, 256) for d, o in ((128, "-pfl"), (128, "-pfo"), (64, "-pfl-pfo"), (2016, "-pfl-pfo"))]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -164,9 +166,23 @@ def test_our2_arithmetic_is_c_operators():
         assert ("rvv_our2_f64" if dtype == "float64" else "rvv_our2_f32") in code, name
 
 
+def test_our2_prefetch_options():
+    """pfl: hints before loads only; pfo: the distance in the hint's offset field (no rvv.our1 hint left)"""
+    code = "".join(ps.get_code_str(create(name, "rvv.our2-vls256-pf128-pfl")) for name in kernels())
+    assert "rvv_our1_prefetch_read" in code and "prefetch_write" not in code
+    code = "".join(ps.get_code_str(create(name, "rvv.our2-vls256-pf128-pfo")) for name in kernels())
+    assert "rvv_our2_prefetch_read(" in code and "rvv_our2_prefetch_write(" in code and "rvv_our1_prefetch" not in code
+
+
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64}
+    off = {"pfl": False, "pfo": False}
+    assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
+    assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, "pfl": True, "pfo": True}
+    for wrong in ("rvv.our2-vls128-pfl", "rvv.our2-vls128-pfo", "rvv.our2-vls128-pf100-pfo",
+                  "rvv.our2-vls128-pf2048-pfo"):
+        with pytest.raises(ValueError):
+            parse_options(wrong)
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
         with pytest.raises(ValueError):
             parse_options(wrong)

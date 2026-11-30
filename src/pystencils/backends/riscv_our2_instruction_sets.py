@@ -1,7 +1,15 @@
 """``rvv.our2``: our experimental RVV backend 2, vector-length specific only, with fixed-size vector types.
 
-Name: ``rvv.our2-vls<N>[-pf<D>]`` with N = 128, 256, 512 or 1024 (required); LMUL is 1. Names
+Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo]]`` with N = 128, 256, 512 or 1024 (required); LMUL is 1. Names
 (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
+
+Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate, a name never reused):
+
+  ``pf<D>``  ``rvv.our1``'s prefetch: every vector load and store first prefetches the address D bytes ahead.
+  ``pfl``    with ``pf<D>``: hints before loads only, none before stores (in AA streaming every location a cell
+             update stores to is one it loaded, so its line is already on its way: notes12 I00).
+  ``pfo``    with ``pf<D>``: the distance in the hint's offset field (``rvv_our2_prefetch.h``), no add per hint;
+             D a multiple of 32, at most 2016.
 
 Vectors have the RVV types with ``riscv_rvv_vector_bits`` (``rvv_our2.h``), so ``+ - * /`` are plain C operators:
 the compiler fuses, folds and schedules the arithmetic itself, which ``rvv.our1`` has to do by hand (its ``vf`` and
@@ -29,23 +37,41 @@ def parse_options(instruction_set):
     name, *tokens = instruction_set.split('-')
     if name != 'rvv.our2':
         raise ValueError(f"not an rvv.our2 instruction set: {instruction_set}")
-    options = {'vlen': None, 'prefetch': None}
+    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False}
     for token in tokens:
         if token.startswith('vls') and token[3:].isdigit() and int(token[3:]) in VLENS:
             options['vlen'] = int(token[3:])
         elif token.startswith('pf') and token[2:].isdigit() and int(token[2:]) > 0:
             options['prefetch'] = int(token[2:])
+        elif token in ('pfl', 'pfo'):
+            options[token] = True
         else:
             raise ValueError(f"unknown option '{token}' in instruction set {instruction_set} (rvv.our2 takes "
-                             f"vls<N>, N in {VLENS}, and pf<bytes>)")
+                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl and pfo)")
     if options['vlen'] is None:
         raise ValueError(f"{instruction_set}: rvv.our2 is vector-length specific, its name needs vls<N>")
+    if (options['pfl'] or options['pfo']) and not options['prefetch']:
+        raise ValueError(f"{instruction_set}: pfl and pfo change pf<bytes>, which is missing")
+    if options['pfo'] and (options['prefetch'] % 32 or options['prefetch'] > 2016):
+        raise ValueError(f"{instruction_set}: pfo puts the distance in the hint's offset field: a multiple of 32, "
+                         f"at most 2016")
     return options
 
 
 def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='rvv.our2-vls256'):
     options = parse_options(instruction_set)
-    result = instruction_set_for(data_type, dict(options, lmul=1, vf=False, fma=False))
+    distance = options['prefetch']
+    own_hints = options['pfl'] or options['pfo']  # else rvv.our1's prefetch (pf<D> alone)
+    result = instruction_set_for(data_type, dict(options, lmul=1, vf=False, fma=False,
+                                                 prefetch=None if own_hints else distance))
+    if own_hints:
+        hint = 'rvv_our2_prefetch' if options['pfo'] else 'rvv_our1_prefetch'
+        for key in ('loadU', 'loadS'):
+            result[key] = f'({hint}_read({{0}}, {distance}), {result[key]})'
+        if not options['pfl']:
+            for key in ('storeU', 'storeS', 'maskStoreU', 'maskStoreS'):
+                result[key] = f'({hint}_write({{0}}, {distance}), {result[key]})'
+        result['headers'].append(f'"{hint}.h"')
 
     types = {'float': 'rvv_our2_f32', 'double': 'rvv_our2_f64', 'int': 'rvv_our2_i32'}
     vector, integer = types[data_type], types['int']
