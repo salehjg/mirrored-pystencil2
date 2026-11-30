@@ -233,6 +233,8 @@ def vectorize_inner_loops_and_adapt_load_stores(ast_node, assume_aligned, nontem
             rng._symbols_defined = set(new_result_symbols)
         fast_subs(loop_node, substitutions, skip=lambda e: isinstance(e, RNGBase))
         insert_vector_casts(loop_node, vector_is, default_float_type)
+        if 'loop_transform' in vector_is:  # the backend's own change of the vectorized loop (rvv.our2: pfg, late)
+            vector_is['loop_transform'](loop_node)
 
 
 def mask_conditionals(loop_body):

@@ -45,6 +45,9 @@ def kernels():
         "stencil32": ([ps.Assignment(t.center, sp.sqrt(sp.Abs(s.center)) + 3 * s[0, 1] - s[0, -1] / 5)], "float32"),
         "select64": ([ps.Assignment(b.center, sp.Piecewise((a.center, a.center > a[0, 1]), (a[0, 1], True)))],
                      "float64"),
+        # loads of the updated cell only (rvv.our2's pfg gathers their hints), as separate statements
+        "own32": ([ps.Assignment(w, s.center), ps.Assignment(v, s.center * s.center),
+                   ps.Assignment(t.center, 2 * w + v / 3)], "float32"),
         # scalar operands with every sign (rvv.our2's vfs: .vf forms, fused, negations taken up)
         "signs64": ([ps.Assignment(w, 0.3),
                      ps.Assignment(b.center, a.center + 0.5 * a[1, 0] - (0.75 * a[0, -1] - a[0, 1]) * a[-1, 0]
@@ -136,7 +139,9 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     (f"rvv.our2-vls{n}-pf{d}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
     for n in (128, 256) for d, o in ((128, "-pfl"), (128, "-pfo"), (64, "-pfl-pfo"), (2016, "-pfl-pfo"))] + [
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-    for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")]
+    for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")] + [
+    (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
+    for n in (128, 256) for o in ("-pf64-pfl-pfo-pfg", "-late", "-pf64-pfl-pfo-pfg-late-vfs-kreg")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -216,16 +221,37 @@ def test_our2_vfs_signs():
     assert "rvv_our2_kreg(0.5)" in kreg and "rvv_our2_kreg(w)" not in kreg
 
 
+def test_our2_pfg_late():
+    """pfg: a loop that reads only its own cell has its hints in one block, run once per cache line, and loads
+    without hints; a loop that reads neighbours keeps a hint per load. late: a load just before its first user."""
+    iset = "rvv.our2-vls128-pf64-pfl-pfo-pfg-late"
+    own = ps.get_code_str(create("own32", iset))
+    assert "& 15) == 0)" in own  # float32: 16 elements in a 64-byte line (the inner loop's counter: ctr_1 in 2D)
+    assert own.count("rvv_our2_prefetch_read(") == 1 and "(rvv_our2_prefetch_read(" not in own
+    nbr = ps.get_code_str(create("stencil64", iset))
+    assert "& 7) == 0)" not in nbr and "(rvv_our2_prefetch_read(" in nbr
+    x, y, z = sp.symbols("x y z")
+    a, b = ps.fields(f"a, b: float64[{SHAPE[0]}, {SHAPE[1]}]")
+    asg = [ps.Assignment(x, a[0, 1]), ps.Assignment(y, a[0, -1]), ps.Assignment(z, 3 * x),
+           ps.Assignment(b.center, z + y)]
+    config = ps.CreateKernelConfig(cpu_vectorize_info={"instruction_set": "rvv.our2-vls128-late"})
+    code = ps.get_code_str(ps.create_kernel(asg, config=config))
+    start = code.index("+= 2)")  # the vector loop (2 float64 lanes), up to its store
+    vector = code[start:code.index("__riscv_vse64", start)]
+    assert vector.index("const rvv_our2_f64 z") < vector.index("const rvv_our2_f64 y")
+
+
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    off = {"pfl": False, "pfo": False, "vfs": False, "kreg": False}
+    off = {"pfl": False, "pfo": False, "pfg": False, "late": False, "vfs": False, "kreg": False}
     assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
     assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, **off, "pfl": True,
                                                              "pfo": True}
     assert parse_options("rvv.our2-vls128-vfs-kreg") == {"vlen": 128, "prefetch": None, **off, "vfs": True,
                                                          "kreg": True}
     for wrong in ("rvv.our2-vls128-pfl", "rvv.our2-vls128-pfo", "rvv.our2-vls128-pf100-pfo",
-                  "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi"):
+                  "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi",
+                  "rvv.our2-vls128-pf64-pfg", "rvv.our2-vls128-pf64-pfl-pfg", "rvv.our2-vls128-m2"):
         with pytest.raises(ValueError):
             parse_options(wrong)
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):

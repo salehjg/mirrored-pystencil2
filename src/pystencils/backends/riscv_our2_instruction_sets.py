@@ -1,6 +1,7 @@
 """``rvv.our2``: our experimental RVV backend 2, vector-length specific only, with fixed-size vector types.
 
-Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo]][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024 (required); LMUL is 1. Names
+Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg]][-late][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024 (required);
+LMUL is 1. Names
 (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
 
 Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate, a name never reused):
@@ -10,6 +11,14 @@ Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate
              update stores to is one it loaded, so its line is already on its way: notes12 I00).
   ``pfo``    with ``pf<D>``: the distance in the hint's offset field (``rvv_our2_prefetch.h``), no add per hint;
              D a multiple of 32, at most 2016.
+  ``pfg``    with ``pf<D>-pfl-pfo``: in a vector loop whose loads all read the cell being updated (no neighbour
+             offset: the AA even step), one hint per stream and 64-byte cache line instead of one per load: the hints
+             taken off the loads and issued together at the top of the loop body when the loop counter is a multiple
+             of a line's elements (notes12 I04: the per-load hints cost that loop up to a quarter of its time; in
+             loops that read neighbours, gated hints lose, so they keep a hint per load).
+  ``late``   in a vector loop that reads neighbours (the AA odd step, pull), each load statement moved down to just
+             before the first statement that uses it; every load stays before the first store or other statement
+             (AA updates in place). GCC 14 keeps the order of the loads, which the hints pin (notes12 I04).
   ``vfs``    an operand that is the same in every lane (a splat of a number or a scalar symbol, not -1) goes to the
              ``.vf`` intrinsics as a scalar (``vfadd_vf``, ``vfsub_vf``, ``vfrsub_vf``, ``vfmul_vf``, ``vfdiv_vf``,
              ``vfrdiv_vf``); such a product feeding ``+`` or ``-`` becomes the fused ``.vf`` form whose signs fit
@@ -36,6 +45,8 @@ Like every fixed-width instruction set of pystencils 1.4 (``rvv.our1-vls<N>``, `
 known at code generation and shorter than one vector, the vectorizer emits one full vector iteration and no remainder
 loop, which writes past the row. waLBerla's kernels have run-time row lengths and are not affected.
 """
+
+import sympy as sp
 
 from pystencils.backends.riscv_our1_instruction_sets import _Splat, _Template, instruction_set_for
 
@@ -155,17 +166,18 @@ def parse_options(instruction_set):
     name, *tokens = instruction_set.split('-')
     if name != 'rvv.our2':
         raise ValueError(f"not an rvv.our2 instruction set: {instruction_set}")
-    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'vfs': False, 'kreg': False}
+    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'pfg': False, 'late': False, 'vfs': False,
+               'kreg': False}
     for token in tokens:
         if token.startswith('vls') and token[3:].isdigit() and int(token[3:]) in VLENS:
             options['vlen'] = int(token[3:])
         elif token.startswith('pf') and token[2:].isdigit() and int(token[2:]) > 0:
             options['prefetch'] = int(token[2:])
-        elif token in ('pfl', 'pfo', 'vfs', 'kreg'):
+        elif token in ('pfl', 'pfo', 'pfg', 'late', 'vfs', 'kreg'):
             options[token] = True
         else:
             raise ValueError(f"unknown option '{token}' in instruction set {instruction_set} (rvv.our2 takes "
-                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, vfs and kreg)")
+                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, late, vfs and kreg)")
     if options['vlen'] is None:
         raise ValueError(f"{instruction_set}: rvv.our2 is vector-length specific, its name needs vls<N>")
     if (options['pfl'] or options['pfo']) and not options['prefetch']:
@@ -173,9 +185,97 @@ def parse_options(instruction_set):
     if options['pfo'] and (options['prefetch'] % 32 or options['prefetch'] > 2016):
         raise ValueError(f"{instruction_set}: pfo puts the distance in the hint's offset field: a multiple of 32, "
                          f"at most 2016")
+    if options['pfg'] and not (options['pfl'] and options['pfo']):
+        raise ValueError(f"{instruction_set}: pfg gathers the hints of pf<bytes>-pfl-pfo, which it needs")
     if options['kreg'] and not options['vfs']:
         raise ValueError(f"{instruction_set}: kreg changes the numbers of vfs, which is missing")
     return options
+
+
+def _is_load(node):
+    """a statement that only loads a vector into a symbol"""
+    from pystencils import astnodes as ast
+    from pystencils.typing import CastFunc, VectorMemoryAccess
+    if not isinstance(node, ast.SympyAssignment) or not isinstance(node.lhs, sp.Symbol):
+        return False
+    rhs = node.rhs
+    while isinstance(rhs, CastFunc) and not isinstance(rhs, VectorMemoryAccess):  # (a VectorMemoryAccess is a CastFunc)
+        rhs = rhs.args[0]
+    return isinstance(rhs, VectorMemoryAccess)
+
+
+def _reads(node):
+    """the vector loads in a statement's right-hand side (none for other nodes)"""
+    from pystencils import astnodes as ast
+    from pystencils.typing import VectorMemoryAccess
+    return sorted(node.rhs.atoms(VectorMemoryAccess), key=str) if isinstance(node, ast.SympyAssignment) else []
+
+
+def _late_loads(body):
+    """late: every load statement just before the first statement that uses it, all before the first other node"""
+    from pystencils import astnodes as ast
+    pending, order = [], []
+    for node in body.args:
+        if _is_load(node):
+            pending.append(node)
+            continue
+        if isinstance(node, ast.SympyAssignment) and isinstance(node.lhs, sp.Symbol):
+            used = {s.name for s in node.rhs.atoms(sp.Symbol)}
+            take = [p for p in pending if p.lhs.name in used]
+        else:  # a store, or anything else
+            take = pending
+        order += take
+        pending = [p for p in pending if all(p is not q for q in take)]
+        order.append(node)
+    body._nodes = order + pending
+
+
+def _gated_hints(loop, hint, distance, per_line):
+    """pfg: the loop's loads printed without their hint (loadA), their hints in one block at the top of the body"""
+    from pystencils import astnodes as ast
+    from pystencils.backends.cbackend import CustomCodeNode, CustomSympyPrinter
+    from pystencils.typing import VectorMemoryAccess
+    printer, replace, calls, symbols = CustomSympyPrinter(), {}, [], set()
+    for node in loop.body.args:
+        for load in _reads(node):
+            if load not in replace:
+                replace[load] = VectorMemoryAccess(load.args[0], load.args[1], True, *load.args[3:])
+                call = f"{hint}_read(& {printer.doprint(load.args[0])}, {distance});"
+                if call not in calls:
+                    calls.append(call)
+                symbols |= load.args[0].atoms(sp.Symbol)
+    for node in loop.body.args:
+        if isinstance(node, ast.SympyAssignment):
+            node.rhs = node.rhs.xreplace(replace)
+    counter = loop.loop_counter_symbol.name
+    code = f"if (({counter} & {per_line - 1}) == 0)\n{{\n" + "".join(f"   {c}\n" for c in calls) + "}"
+    loop.body.insert_front(CustomCodeNode(code, symbols, set()))
+
+
+class _LoopTransform:
+    """the vectorizer's hook (cpu/vectorization.py): pfg for loops whose loads all read their own cell, late for
+    loops that read neighbours. Equal when its settings are (pystencils_walberla requires the instruction sets of a
+    kernel family, e.g. the AA even and odd kernels, to be equal)."""
+
+    def __init__(self, options, hint, per_line):
+        self.options, self.hint, self.per_line = options, hint, per_line
+        self.key = (tuple(sorted(options.items())), hint, per_line)
+
+    def __eq__(self, other):
+        return isinstance(other, _LoopTransform) and self.key == other.key
+
+    def __hash__(self):
+        return hash(self.key)
+
+    def __call__(self, loop):
+        reads = [load for node in loop.body.args for load in _reads(node)]
+        if not reads:
+            return
+        own_cell = all(all(o == 0 for o in load.args[0].offsets) for load in reads)
+        if own_cell and self.options['pfg']:
+            _gated_hints(loop, self.hint, self.options['prefetch'], self.per_line)
+        elif not own_cell and self.options['late']:
+            _late_loads(loop.body)
 
 
 def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='rvv.our2-vls256'):
@@ -184,6 +284,8 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     own_hints = options['pfl'] or options['pfo']  # else rvv.our1's prefetch (pf<D> alone)
     result = instruction_set_for(data_type, dict(options, lmul=1, vf=False, fma=False,
                                                  prefetch=None if own_hints else distance))
+    if options['pfg']:
+        result['loadA'] = result['loadU']  # the load without its hint (pfg's gated block issues the hints)
     if own_hints:
         hint = 'rvv_our2_prefetch' if options['pfo'] else 'rvv_our1_prefetch'
         for key in ('loadU', 'loadS'):
@@ -209,8 +311,12 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
             result[op] = _ScalarOperand(op, t, options['kreg'], tables)
         if options['kreg']:
             result['headers'].append('"rvv_our2_kreg.h"')
-    for key in ('loadU', 'loadS', 'sqrt', 'abs', 'blendv'):
-        result[key] = f'(({vector})({result[key]}))'
+    for key in ('loadU', 'loadA', 'loadS', 'sqrt', 'abs', 'blendv'):
+        if key in result:
+            result[key] = f'(({vector})({result[key]}))'
+    if options['pfg'] or options['late']:
+        per_line = 64 // {'float': 4, 'double': 8}[data_type]  # elements in a 64-byte cache line
+        result['loop_transform'] = _LoopTransform(options, 'rvv_our2_prefetch', per_line)
     for key in ('makeVecConstInt', 'makeVecIndex', '+int'):
         result[key] = f'(({integer})({result[key]}))'
     result.update(types)
