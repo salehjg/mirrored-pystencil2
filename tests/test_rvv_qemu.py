@@ -123,7 +123,7 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     ("rvv.our1-vls256", "-march=rv64gcv_zvl256b", 256),
     ("rvv.our1-vls256-m2-vf-fma-pf128", "-march=rv64gcv_zvl256b", 256),
 ] + [(f"rvv.our2-vls{n}{pf}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-     for n in (128, 256, 512, 1024) for pf in ("", "-pf128", "-vfi", "-pf128-vfi")]
+     for n in (128, 256, 512, 1024) for pf in ("", "-pf128")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -164,20 +164,9 @@ def test_our2_arithmetic_is_c_operators():
         assert ("rvv_our2_f64" if dtype == "float64" else "rvv_our2_f32") in code, name
 
 
-def test_our2_vfi_scalar_operands_only():
-    """rvv.our2's vfi: .vf intrinsics (plain and fused) for scalar operands, C operators between two vectors."""
-    for name in kernels():
-        code = ps.get_code_str(create(name, "rvv.our2-vls256-vfi"))
-        assert not any(f"__riscv_vf{op}_vv" in code for op in ("add", "sub", "mul", "div", "macc", "nmsac", "msac")), name
-    code = "".join(ps.get_code_str(create(name, "rvv.our2-vls256-vfi")) for name in kernels())
-    assert "_vf_f" in code and "__riscv_vfmacc_vf" in code
-    assert ", -1.0" not in code  # a factor -1 is a C negation, not vfmul_vf(x, -1.0)
-
-
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, "vfi": False}
-    assert parse_options("rvv.our2-vls128-vfi") == {"vlen": 128, "prefetch": None, "vfi": True}
+    assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64}
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
         with pytest.raises(ValueError):
             parse_options(wrong)
