@@ -1,6 +1,7 @@
 """``rvv.our2``: our experimental RVV backend 2, vector-length specific only, with fixed-size vector types.
 
-Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo]][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024 (required); LMUL is 1. Names
+Name: ``rvv.our2-vls<N>[-m2][-pf<D>[-pfl][-pfo]][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024 (required); LMUL 1,
+or 2 with ``m2``. Names
 (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
 
 Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate, a name never reused):
@@ -17,6 +18,8 @@ Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate
              operation takes up as a sign. Arithmetic between two vectors stays C operators. For compilers that
              keep a splat in a vector register for the whole loop and never use a ``.vf`` form for it (GCC 14:
              notes12 I00, I03), which costs vector registers and spills.
+  ``m2``     LMUL 2: every vector a group of two registers, twice the lanes per instruction (fixed-size types
+             ``rvv_our2_f32m2`` etc., ``rvv_our2.h``); 16 vector values fit in the registers instead of 32.
   ``kreg``   with ``vfs``: a number given to a ``.vf`` intrinsic as ``rvv_our2_kreg(<number>)``
              (``rvv_our2_kreg.h``), opaque to the compiler, so that it stays in a floating-point register instead
              of being loaded from the constant pool before each use (GCC 14 in large loops).
@@ -155,7 +158,7 @@ def parse_options(instruction_set):
     name, *tokens = instruction_set.split('-')
     if name != 'rvv.our2':
         raise ValueError(f"not an rvv.our2 instruction set: {instruction_set}")
-    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'vfs': False, 'kreg': False}
+    options = {'vlen': None, 'lmul': 1, 'prefetch': None, 'pfl': False, 'pfo': False, 'vfs': False, 'kreg': False}
     for token in tokens:
         if token.startswith('vls') and token[3:].isdigit() and int(token[3:]) in VLENS:
             options['vlen'] = int(token[3:])
@@ -163,9 +166,11 @@ def parse_options(instruction_set):
             options['prefetch'] = int(token[2:])
         elif token in ('pfl', 'pfo', 'vfs', 'kreg'):
             options[token] = True
+        elif token == 'm2':
+            options['lmul'] = 2
         else:
             raise ValueError(f"unknown option '{token}' in instruction set {instruction_set} (rvv.our2 takes "
-                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, vfs and kreg)")
+                             f"vls<N>, N in {VLENS}, m2, pf<bytes>, pfl, pfo, vfs and kreg)")
     if options['vlen'] is None:
         raise ValueError(f"{instruction_set}: rvv.our2 is vector-length specific, its name needs vls<N>")
     if (options['pfl'] or options['pfo']) and not options['prefetch']:
@@ -182,7 +187,8 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     options = parse_options(instruction_set)
     distance = options['prefetch']
     own_hints = options['pfl'] or options['pfo']  # else rvv.our1's prefetch (pf<D> alone)
-    result = instruction_set_for(data_type, dict(options, lmul=1, vf=False, fma=False,
+    lmul = options['lmul']
+    result = instruction_set_for(data_type, dict(options, vf=False, fma=False,
                                                  prefetch=None if own_hints else distance))
     if own_hints:
         hint = 'rvv_our2_prefetch' if options['pfo'] else 'rvv_our1_prefetch'
@@ -193,7 +199,8 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
                 result[key] = f'({hint}_write({{0}}, {distance}), {result[key]})'
         result['headers'].append(f'"{hint}.h"')
 
-    types = {'float': 'rvv_our2_f32', 'double': 'rvv_our2_f64', 'int': 'rvv_our2_i32'}
+    m = '' if lmul == 1 else f'm{lmul}'
+    types = {'float': f'rvv_our2_f32{m}', 'double': f'rvv_our2_f64{m}', 'int': f'rvv_our2_i32{m}'}
     vector, integer = types[data_type], types['int']
     for op in '+-*/':
         result[op] = f'({{0}}) {op} ({{1}})'
@@ -202,7 +209,7 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     result['makeVecConst'] = f'(({{0}}) - ({vector}){{{{}}}})'
     if options['vfs']:
         bits = {'float': 32, 'double': 64}[data_type]
-        t = {'vector': vector, 'suffix': f'f{bits}m1', 'vl': options['vlen'] // bits}
+        t = {'vector': vector, 'suffix': f'f{bits}m{lmul}', 'vl': options['vlen'] * lmul // bits}
         tables = ({}, {}, {})  # splats, negations, products: shared by the splat and the four operators
         result['makeVecConst'] = _Splat(result['makeVecConst'], tables[0])
         for op in '+-*/':

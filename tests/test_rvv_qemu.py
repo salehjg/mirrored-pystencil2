@@ -136,7 +136,9 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     (f"rvv.our2-vls{n}-pf{d}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
     for n in (128, 256) for d, o in ((128, "-pfl"), (128, "-pfo"), (64, "-pfl-pfo"), (2016, "-pfl-pfo"))] + [
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-    for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")]
+    for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")] + [
+    (f"rvv.our2-vls{n}-m2{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
+    for n in (128, 256) for o in ("", "-pf64-pfl-pfo-vfs-kreg")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -218,7 +220,7 @@ def test_our2_vfs_signs():
 
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    off = {"pfl": False, "pfo": False, "vfs": False, "kreg": False}
+    off = {"lmul": 1, "pfl": False, "pfo": False, "vfs": False, "kreg": False}
     assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
     assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, **off, "pfl": True,
                                                              "pfo": True}
@@ -228,7 +230,8 @@ def test_our2_names():
                   "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi"):
         with pytest.raises(ValueError):
             parse_options(wrong)
-    for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
+    assert parse_options("rvv.our2-vls128-m2-vfs") == {"vlen": 128, "prefetch": None, **off, "lmul": 2, "vfs": True}
+    for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m4", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
         with pytest.raises(ValueError):
             parse_options(wrong)
 
