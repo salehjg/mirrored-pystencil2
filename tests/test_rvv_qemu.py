@@ -141,8 +141,7 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
     for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")] + [
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-    for n in (128, 256) for o in ("-pf64-pfl-pfo-pfg", "-late", "-pf64-pfl-pfo-pfg-late-vfs-kreg", "-vfs-rcp",
-                                  "-pf64-pfl-pfo-pfg-late-vfs-kreg-rcp")]
+    for n in (128, 256) for o in ("-pf64-pfl-pfo-pfg", "-late", "-pf64-pfl-pfo-pfg-late-vfs-kreg")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -242,17 +241,9 @@ def test_our2_pfg_late():
     assert vector.index("const rvv_our2_f64 z") < vector.index("const rvv_our2_f64 y")
 
 
-def test_our2_rcp():
-    """rcp: a scalar divided by a vector through rvv_our2_rcp_f64/f32 (estimate and Newton steps), no vfrdiv left"""
-    code = "".join(ps.get_code_str(create(name, "rvv.our2-vls128-vfs-kreg-rcp")) for name in kernels())
-    assert "rvv_our2_rcp_f64(" in code and "vfrdiv_vf" not in code
-    assert '"rvv_our2_rcp.h"' in get_headers(create("signs64", "rvv.our2-vls128-vfs-rcp"))
-    assert "rvv_our2_rcp" not in "".join(ps.get_code_str(create(name, "rvv.our2-vls128-vfs")) for name in kernels())
-
-
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    off = {"pfl": False, "pfo": False, "pfg": False, "late": False, "vfs": False, "kreg": False, "rcp": False}
+    off = {"pfl": False, "pfo": False, "pfg": False, "late": False, "vfs": False, "kreg": False}
     assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
     assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, **off, "pfl": True,
                                                              "pfo": True}
@@ -260,8 +251,7 @@ def test_our2_names():
                                                          "kreg": True}
     for wrong in ("rvv.our2-vls128-pfl", "rvv.our2-vls128-pfo", "rvv.our2-vls128-pf100-pfo",
                   "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi",
-                  "rvv.our2-vls128-pf64-pfg", "rvv.our2-vls128-pf64-pfl-pfg", "rvv.our2-vls128-m2",
-                  "rvv.our2-vls128-rcp", "rvv.our2-vls128-rpo"):
+                  "rvv.our2-vls128-pf64-pfg", "rvv.our2-vls128-pf64-pfl-pfg", "rvv.our2-vls128-m2"):
         with pytest.raises(ValueError):
             parse_options(wrong)
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
