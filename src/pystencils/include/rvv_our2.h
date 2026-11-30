@@ -13,15 +13,8 @@
 typedef vfloat32m1_t rvv_our2_f32 __attribute__((riscv_rvv_vector_bits(__riscv_v_fixed_vlen)));
 typedef vfloat64m1_t rvv_our2_f64 __attribute__((riscv_rvv_vector_bits(__riscv_v_fixed_vlen)));
 typedef vint32m1_t rvv_our2_i32 __attribute__((riscv_rvv_vector_bits(__riscv_v_fixed_vlen)));
-// LMUL 2 (option m2): register groups of two, twice the lanes
-typedef vfloat32m2_t rvv_our2_f32m2 __attribute__((riscv_rvv_vector_bits(__riscv_v_fixed_vlen * 2)));
-typedef vfloat64m2_t rvv_our2_f64m2 __attribute__((riscv_rvv_vector_bits(__riscv_v_fixed_vlen * 2)));
-typedef vint32m2_t rvv_our2_i32m2 __attribute__((riscv_rvv_vector_bits(__riscv_v_fixed_vlen * 2)));
 #else
 typedef struct rvv_our2_needs_flag_mrvv_vector_bits_zvl rvv_our2_f32;
 typedef struct rvv_our2_needs_flag_mrvv_vector_bits_zvl rvv_our2_f64;
 typedef struct rvv_our2_needs_flag_mrvv_vector_bits_zvl rvv_our2_i32;
-typedef struct rvv_our2_needs_flag_mrvv_vector_bits_zvl rvv_our2_f32m2;
-typedef struct rvv_our2_needs_flag_mrvv_vector_bits_zvl rvv_our2_f64m2;
-typedef struct rvv_our2_needs_flag_mrvv_vector_bits_zvl rvv_our2_i32m2;
 #endif
