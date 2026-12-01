@@ -1,6 +1,6 @@
 """``rvv.our2``: our experimental RVV backend 2, vector-length specific only, with fixed-size vector types.
 
-Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg[-pfr]]][-late][-early][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024
+Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg[-pfr|-pfs]]][-late][-early][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024
 (required);
 LMUL is 1. Names
 (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
@@ -21,6 +21,13 @@ Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate
              at the row's last line the first line of the next row (the enclosing loop's next iteration) instead:
              a row padded to whole lines ends in a line of ghost cells and padding that the loop never reads
              (docs/notes13 C8, I15: 4-8 % of the even kernels' time with every core busy, and with one).
+  ``pfs``    with ``pfg``, instead of ``pfr``: the same hints computed without a branch and without row-invariant
+             addresses: per field one offset, ``rvv_row_<f> = (counter + <line> < <stop>) ? <distance> : <row step>
+             - <counter step> * (counter - <start>)`` (in elements), and every hint at its stream's own address plus
+             it. In a loop with many live values the next row's addresses of ``pfr``'s else branch change the
+             compiler's register allocation (GCC 14: refined's even loop 76 more instructions per iteration, mostly
+             spills); the offset keeps the loop's allocation (docs/notes13 I17, I18: refined's kernels -4.2 %,
+             refined64 -1.8 %, ugc within 0.3 %).
   ``late``   in a vector loop that reads neighbours (the AA odd step, pull), each load statement moved down to just
              before the first statement that uses it; every load stays before the first store or other statement
              (AA updates in place). GCC 14 keeps the order of the loads, which the hints pin (notes12 I04).
@@ -176,18 +183,18 @@ def parse_options(instruction_set):
     name, *tokens = instruction_set.split('-')
     if name != 'rvv.our2':
         raise ValueError(f"not an rvv.our2 instruction set: {instruction_set}")
-    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'pfg': False, 'pfr': False, 'late': False,
-               'early': False, 'vfs': False, 'kreg': False}
+    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'pfg': False, 'pfr': False, 'pfs': False,
+               'late': False, 'early': False, 'vfs': False, 'kreg': False}
     for token in tokens:
         if token.startswith('vls') and token[3:].isdigit() and int(token[3:]) in VLENS:
             options['vlen'] = int(token[3:])
         elif token.startswith('pf') and token[2:].isdigit() and int(token[2:]) > 0:
             options['prefetch'] = int(token[2:])
-        elif token in ('pfl', 'pfo', 'pfg', 'pfr', 'late', 'early', 'vfs', 'kreg'):
+        elif token in ('pfl', 'pfo', 'pfg', 'pfr', 'pfs', 'late', 'early', 'vfs', 'kreg'):
             options[token] = True
         else:
             raise ValueError(f"unknown option '{token}' in instruction set {instruction_set} (rvv.our2 takes "
-                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, pfr, late, early, vfs and kreg)")
+                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, pfr, pfs, late, early, vfs and kreg)")
     if options['vlen'] is None:
         raise ValueError(f"{instruction_set}: rvv.our2 is vector-length specific, its name needs vls<N>")
     if (options['pfl'] or options['pfo']) and not options['prefetch']:
@@ -197,8 +204,10 @@ def parse_options(instruction_set):
                          f"at most 2016")
     if options['pfg'] and not (options['pfl'] and options['pfo']):
         raise ValueError(f"{instruction_set}: pfg gathers the hints of pf<bytes>-pfl-pfo, which it needs")
-    if options['pfr'] and not options['pfg']:
-        raise ValueError(f"{instruction_set}: pfr changes the gathered hints of pfg, which is missing")
+    if (options['pfr'] or options['pfs']) and not options['pfg']:
+        raise ValueError(f"{instruction_set}: pfr and pfs change the gathered hints of pfg, which is missing")
+    if options['pfr'] and options['pfs']:
+        raise ValueError(f"{instruction_set}: pfr and pfs are two forms of the same hints, take one")
     if options['kreg'] and not options['vfs']:
         raise ValueError(f"{instruction_set}: kreg changes the numbers of vfs, which is missing")
     return options
@@ -281,15 +290,18 @@ def _early_stores(body):
     body._nodes = order
 
 
-def _gated_hints(loop, hint, distance, per_line, row=False):
+def _gated_hints(loop, hint, distance, per_line, row=None):
     """pfg: the loop's loads printed without their hint (loadA), their hints in one block at the top of the body;
-    row (pfr): at the row's last line the next row's first line instead"""
+    row 'branch' (pfr): at the row's last line the next row's first line instead; row 'select' (pfs): the same
+    addresses through one offset per field"""
     from pystencils import astnodes as ast
     from pystencils.backends.cbackend import CustomCodeNode, CustomSympyPrinter
     from pystencils.typing import VectorMemoryAccess, get_next_parent_of_type
     printer, replace, calls, nexts, symbols = CustomSympyPrinter(), {}, [], [], set()
+    offsets, selected = {}, []  # pfs: field name -> its offset's definition; the hints at address + offset
     counter = loop.loop_counter_symbol
     outer = get_next_parent_of_type(loop, ast.LoopOverCoordinate) if row else None
+    stop = printer.doprint(loop.stop)
     for node in loop.body.args:
         for load in _reads(node):
             if load not in replace:
@@ -302,6 +314,15 @@ def _gated_hints(loop, hint, distance, per_line, row=False):
                         index = access.args[1]
                         step = sp.diff(index, outer.loop_counter_symbol) * outer.step
                         nexts.append(f"{hint}_read(& {printer.doprint(access.base.label)}[{printer.doprint(index.subs(counter, loop.start))} + {printer.doprint(step)}], 0);")
+                        name = access.field.name
+                        back = sp.diff(index, counter) * (counter - loop.start)  # from the row's start to here
+                        back = f"({printer.doprint(back)})" if isinstance(back, sp.Add) else printer.doprint(back)
+                        ahead, rest = divmod(distance, access.field.dtype.numpy_dtype.itemsize)
+                        assert rest == 0, f"pfs: a distance of {distance} bytes is not whole elements of {name}"
+                        offsets.setdefault(name, f"const int64_t rvv_row_{name} = ({counter.name} + {per_line} < "
+                                                 f"{stop}) ? {ahead} : {printer.doprint(step)} - {back};")
+                        selected.append(f"{hint}_read(& {printer.doprint(access)[:-1]} + rvv_row_{name}], 0);")
+                        symbols |= sp.sympify(step).atoms(sp.Symbol)
                 symbols |= access.atoms(sp.Symbol)
     for node in loop.body.args:
         if isinstance(node, ast.SympyAssignment):
@@ -309,10 +330,13 @@ def _gated_hints(loop, hint, distance, per_line, row=False):
     gate = f"if (({counter.name} & {per_line - 1}) == 0)\n{{\n"
     if outer is None:
         code = gate + "".join(f"   {c}\n" for c in calls) + "}"
+    elif row == 'select':
+        code = gate + "".join(f"   {c}\n" for c in [*offsets.values(), *selected]) + "}"
     else:
-        code = (gate + f"   if ({counter.name} + {per_line} < {printer.doprint(loop.stop)})\n   {{\n"
+        code = (gate + f"   if ({counter.name} + {per_line} < {stop})\n   {{\n"
                 + "".join(f"      {c}\n" for c in calls) + "   }\n   else\n   {\n"
                 + "".join(f"      {c}\n" for c in nexts) + "   }\n}")
+    if outer is not None:
         symbols |= outer.loop_counter_symbol.atoms(sp.Symbol) | sp.sympify(loop.stop).atoms(sp.Symbol)
     loop.body.insert_front(CustomCodeNode(code, symbols, set()))
 
@@ -341,7 +365,8 @@ class _LoopTransform:
             if self.options['early']:
                 _early_stores(loop.body)
             if self.options['pfg']:
-                _gated_hints(loop, self.hint, self.options['prefetch'], self.per_line, row=self.options['pfr'])
+                row = 'branch' if self.options['pfr'] else 'select' if self.options['pfs'] else None
+                _gated_hints(loop, self.hint, self.options['prefetch'], self.per_line, row=row)
         elif self.options['late']:
             _late_loads(loop.body)
 
