@@ -8,9 +8,3 @@
 
 #define rvv_our2_prefetch_read(p, D) ({ __asm__ volatile("ori x0, %0, %1" : : "r"(p), "i"((D) + 1)); })
 #define rvv_our2_prefetch_write(p, D) ({ __asm__ volatile("ori x0, %0, %1" : : "r"(p), "i"((D) + 3)); })
-
-// pfp: prefetch.r at p + off, off in bytes known only at run time: the add in the asm, so the compiler keeps p, an
-// address the loop already has (a load's), instead of folding off into the address's array index and computing the
-// whole address again for every hint.
-#define rvv_our2_prefetch_read_at(p, off) \
-   ({ const char * rvv_q_; __asm__ volatile("add %0, %1, %2\n\tori x0, %0, 1" : "=r"(rvv_q_) : "r"(p), "r"(off)); })

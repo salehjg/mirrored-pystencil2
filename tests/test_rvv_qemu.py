@@ -146,8 +146,7 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")] + [
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
     for n in (128, 256) for o in ("-pf64-pfl-pfo-pfg", "-late", "-pf64-pfl-pfo-pfg-late-vfs-kreg", "-pf64-pfl-pfo-pfg-pfr",
-                                  "-early", "-pf64-pfl-pfo-pfg-pfr-late-early-vfs-kreg", "-pf64-pfl-pfo-pfg-pfp",
-                                  "-pf64-pfl-pfo-pfg-pfp-late-early-vfs-kreg")]
+                                  "-early", "-pf64-pfl-pfo-pfg-pfr-late-early-vfs-kreg")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -264,23 +263,10 @@ def test_our2_pfr_early():
     assert nbr == ps.get_code_str(create("stencil32", "rvv.our2-vls128"))
 
 
-def test_our2_pfp():
-    """pfp: pfr's hints, the next row's each at its stream's address in this iteration plus the field's offset in
-    bytes (one row on, back to the row's start), added in the hint's asm; no address that is the same along the row"""
-    code = ps.get_code_str(create("own32", "rvv.our2-vls128-pf64-pfl-pfo-pfg-pfp"))
-    assert "if (ctr_1 + 16 < 68)" in code
-    assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + ctr_1], 64);" in code
-    assert "const int64_t rvv_row_s = (71 - ctr_1) * 4;" in code
-    assert "rvv_our2_prefetch_read_at(& _data_s[71*ctr_0 + ctr_1], rvv_row_s);" in code
-    assert "_data_s[71*ctr_0 + 71]" not in code
-    nbr = ps.get_code_str(create("stencil32", "rvv.our2-vls128-pf64-pfl-pfo-pfg-pfp"))  # neighbours: as pfg
-    assert nbr == ps.get_code_str(create("stencil32", "rvv.our2-vls128-pf64-pfl-pfo-pfg"))
-
-
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    off = {"pfl": False, "pfo": False, "pfg": False, "pfr": False, "pfp": False, "late": False, "early": False,
-           "vfs": False, "kreg": False}
+    off = {"pfl": False, "pfo": False, "pfg": False, "pfr": False, "late": False, "early": False, "vfs": False,
+           "kreg": False}
     assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
     assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, **off, "pfl": True,
                                                              "pfo": True}
@@ -289,8 +275,7 @@ def test_our2_names():
     for wrong in ("rvv.our2-vls128-pfl", "rvv.our2-vls128-pfo", "rvv.our2-vls128-pf100-pfo",
                   "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi",
                   "rvv.our2-vls128-pf64-pfg", "rvv.our2-vls128-pf64-pfl-pfg", "rvv.our2-vls128-m2",
-                  "rvv.our2-vls128-pf64-pfl-pfo-pfr", "rvv.our2-vls128-pfr", "rvv.our2-vls128-pf64-pfl-pfo-pfp",
-                  "rvv.our2-vls128-pf64-pfl-pfo-pfg-pfr-pfp"):
+                  "rvv.our2-vls128-pf64-pfl-pfo-pfr", "rvv.our2-vls128-pfr"):
         with pytest.raises(ValueError):
             parse_options(wrong)
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):
