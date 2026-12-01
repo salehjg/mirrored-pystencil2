@@ -38,7 +38,7 @@ SENTINEL = -7.0  # initial value of the output fields: cells a kernel must not w
 def kernels():
     """name -> (assignments, data type of the kernel's numbers)"""
     a, b = ps.fields(f"a, b: float64[{SHAPE[0]}, {SHAPE[1]}]")
-    s, t = ps.fields(f"s, t: float32[{SHAPE[0]}, {SHAPE[1]}]")
+    s, t, u = ps.fields(f"s, t, u: float32[{SHAPE[0]}, {SHAPE[1]}]")
     w, v = sp.symbols("w v")  # scalars computed in the kernel: their splats are a symbol's, not a number's
     return {
         "stencil64": ([ps.Assignment(b.center, 2 * a.center + a[1, 0] - a[0, -1] * a[-1, 0])], "float64"),
@@ -48,6 +48,9 @@ def kernels():
         # loads of the updated cell only (rvv.our2's pfg gathers their hints), as separate statements
         "own32": ([ps.Assignment(w, s.center), ps.Assignment(v, s.center * s.center),
                    ps.Assignment(t.center, 2 * w + v / 3)], "float32"),
+        # loads of the updated cell, two outputs, one ready before the rest is computed (rvv.our2's early)
+        "early32": ([ps.Assignment(w, s.center * s.center), ps.Assignment(v, sp.sqrt(sp.Abs(w)) + 3 * w),
+                     ps.Assignment(u.center, s.center + 1), ps.Assignment(t.center, 2 * v / (w + 1))], "float32"),
         # scalar operands with every sign (rvv.our2's vfs: .vf forms, fused, negations taken up)
         "signs64": ([ps.Assignment(w, 0.3),
                      ps.Assignment(b.center, a.center + 0.5 * a[1, 0] - (0.75 * a[0, -1] - a[0, 1]) * a[-1, 0]
@@ -67,6 +70,7 @@ def inputs():
         "_data_s": rng.uniform(-2, 2, SHAPE).astype(np.float32),
         "_data_b": np.full(SHAPE, SENTINEL),
         "_data_t": np.full(SHAPE, SENTINEL, dtype=np.float32),
+        "_data_u": np.full(SHAPE, SENTINEL, dtype=np.float32),
     }
 
 
@@ -141,7 +145,8 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
     for n in (128, 256, 512, 1024) for o in ("-vfs", "-pf128-pfl-pfo-vfs-kreg")] + [
     (f"rvv.our2-vls{n}{o}", f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl", n)
-    for n in (128, 256) for o in ("-pf64-pfl-pfo-pfg", "-late", "-pf64-pfl-pfo-pfg-late-vfs-kreg")]
+    for n in (128, 256) for o in ("-pf64-pfl-pfo-pfg", "-late", "-pf64-pfl-pfo-pfg-late-vfs-kreg", "-pf64-pfl-pfo-pfg-pfr",
+                                  "-early", "-pf64-pfl-pfo-pfg-pfr-late-early-vfs-kreg")]
 
 
 @pytest.mark.parametrize("instruction_set, march, vlen", CASES)
@@ -241,9 +246,27 @@ def test_our2_pfg_late():
     assert vector.index("const rvv_our2_f64 z") < vector.index("const rvv_our2_f64 y")
 
 
+def test_our2_pfr_early():
+    """pfr: the gathered hints stay in the row, at its last line the next row's first line (the outer counter + 1,
+    the inner at its start, distance 0). early: a store just after the statements it needs, in own-cell loops only."""
+    code = ps.get_code_str(create("own32", "rvv.our2-vls128-pf64-pfl-pfo-pfg-pfr"))
+    assert "if (ctr_1 + 16 < 68)" in code  # float32, 71 per row: the vector loop ends at 68
+    assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + ctr_1], 64);" in code
+    assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + 71], 0);" in code
+    early = ps.get_code_str(create("early32", "rvv.our2-vls128-early"))
+    vector = early[early.index("+= 4)"):]
+    assert vector.index("__riscv_vse32_v_f32m1(&_data_u") < vector.index("const rvv_our2_f32 v")
+    plain = ps.get_code_str(create("early32", "rvv.our2-vls128"))
+    vector = plain[plain.index("+= 4)"):]
+    assert vector.index("__riscv_vse32_v_f32m1(&_data_u") > vector.index("const rvv_our2_f32 v")
+    nbr = ps.get_code_str(create("stencil32", "rvv.our2-vls128-early"))  # reads neighbours: unchanged
+    assert nbr == ps.get_code_str(create("stencil32", "rvv.our2-vls128"))
+
+
 def test_our2_names():
     from pystencils.backends.riscv_our2_instruction_sets import parse_options
-    off = {"pfl": False, "pfo": False, "pfg": False, "late": False, "vfs": False, "kreg": False}
+    off = {"pfl": False, "pfo": False, "pfg": False, "pfr": False, "late": False, "early": False, "vfs": False,
+           "kreg": False}
     assert parse_options("rvv.our2-vls128-pf64") == {"vlen": 128, "prefetch": 64, **off}
     assert parse_options("rvv.our2-vls128-pf64-pfl-pfo") == {"vlen": 128, "prefetch": 64, **off, "pfl": True,
                                                              "pfo": True}
@@ -251,7 +274,8 @@ def test_our2_names():
                                                          "kreg": True}
     for wrong in ("rvv.our2-vls128-pfl", "rvv.our2-vls128-pfo", "rvv.our2-vls128-pf100-pfo",
                   "rvv.our2-vls128-pf2048-pfo", "rvv.our2-vls128-kreg", "rvv.our2-vls128-vfi",
-                  "rvv.our2-vls128-pf64-pfg", "rvv.our2-vls128-pf64-pfl-pfg", "rvv.our2-vls128-m2"):
+                  "rvv.our2-vls128-pf64-pfg", "rvv.our2-vls128-pf64-pfl-pfg", "rvv.our2-vls128-m2",
+                  "rvv.our2-vls128-pf64-pfl-pfo-pfr", "rvv.our2-vls128-pfr"):
         with pytest.raises(ValueError):
             parse_options(wrong)
     for wrong in ("rvv.our2", "rvv.our2-pf128", "rvv.our2-vls256-m2", "rvv.our2-vls256-vf", "rvv.our2-vls96"):

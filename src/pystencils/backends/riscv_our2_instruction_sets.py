@@ -1,6 +1,7 @@
 """``rvv.our2``: our experimental RVV backend 2, vector-length specific only, with fixed-size vector types.
 
-Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg]][-late][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024 (required);
+Name: ``rvv.our2-vls<N>[-pf<D>[-pfl][-pfo][-pfg[-pfr]]][-late][-early][-vfs[-kreg]]`` with N = 128, 256, 512 or 1024
+(required);
 LMUL is 1. Names
 (simd_instruction_sets.py): ``<isa>.lgcy`` is pystencils' own, ``<isa>.our<N>`` ours.
 
@@ -16,9 +17,18 @@ Options (docs/notes12 of walberla-rvv-support: each one an iteration's candidate
              taken off the loads and issued together at the top of the loop body when the loop counter is a multiple
              of a line's elements (notes12 I04: the per-load hints cost that loop up to a quarter of its time; in
              loops that read neighbours, gated hints lose, so they keep a hint per load).
+  ``pfr``    with ``pfg``: no hint past the row. The gathered block hints the row's next line while there is one, and
+             at the row's last line the first line of the next row (the enclosing loop's next iteration) instead:
+             a row padded to whole lines ends in a line of ghost cells and padding that the loop never reads
+             (docs/notes13 C8, I15: 4-8 % of the even kernels' time with every core busy, and with one).
   ``late``   in a vector loop that reads neighbours (the AA odd step, pull), each load statement moved down to just
              before the first statement that uses it; every load stays before the first store or other statement
              (AA updates in place). GCC 14 keeps the order of the loads, which the hints pin (notes12 I04).
+  ``early``  in a vector loop whose loads all read the cell being updated (the AA even step), each store moved up
+             to just after the last statement it needs: the definition of its value and the last load of its field
+             (in place, every load of a field before its stores). The store then reaches a line its load has just
+             brought, before many other streams' lines can evict it (docs/notes13 I15: refined's even kernel, whose
+             27 PDF streams share few cache sets, -5 to -12 %).
   ``vfs``    an operand that is the same in every lane (a splat of a number or a scalar symbol, not -1) goes to the
              ``.vf`` intrinsics as a scalar (``vfadd_vf``, ``vfsub_vf``, ``vfrsub_vf``, ``vfmul_vf``, ``vfdiv_vf``,
              ``vfrdiv_vf``); such a product feeding ``+`` or ``-`` becomes the fused ``.vf`` form whose signs fit
@@ -166,18 +176,18 @@ def parse_options(instruction_set):
     name, *tokens = instruction_set.split('-')
     if name != 'rvv.our2':
         raise ValueError(f"not an rvv.our2 instruction set: {instruction_set}")
-    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'pfg': False, 'late': False, 'vfs': False,
-               'kreg': False}
+    options = {'vlen': None, 'prefetch': None, 'pfl': False, 'pfo': False, 'pfg': False, 'pfr': False, 'late': False,
+               'early': False, 'vfs': False, 'kreg': False}
     for token in tokens:
         if token.startswith('vls') and token[3:].isdigit() and int(token[3:]) in VLENS:
             options['vlen'] = int(token[3:])
         elif token.startswith('pf') and token[2:].isdigit() and int(token[2:]) > 0:
             options['prefetch'] = int(token[2:])
-        elif token in ('pfl', 'pfo', 'pfg', 'late', 'vfs', 'kreg'):
+        elif token in ('pfl', 'pfo', 'pfg', 'pfr', 'late', 'early', 'vfs', 'kreg'):
             options[token] = True
         else:
             raise ValueError(f"unknown option '{token}' in instruction set {instruction_set} (rvv.our2 takes "
-                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, late, vfs and kreg)")
+                             f"vls<N>, N in {VLENS}, pf<bytes>, pfl, pfo, pfg, pfr, late, early, vfs and kreg)")
     if options['vlen'] is None:
         raise ValueError(f"{instruction_set}: rvv.our2 is vector-length specific, its name needs vls<N>")
     if (options['pfl'] or options['pfo']) and not options['prefetch']:
@@ -187,6 +197,8 @@ def parse_options(instruction_set):
                          f"at most 2016")
     if options['pfg'] and not (options['pfl'] and options['pfo']):
         raise ValueError(f"{instruction_set}: pfg gathers the hints of pf<bytes>-pfl-pfo, which it needs")
+    if options['pfr'] and not options['pfg']:
+        raise ValueError(f"{instruction_set}: pfr changes the gathered hints of pfg, which is missing")
     if options['kreg'] and not options['vfs']:
         raise ValueError(f"{instruction_set}: kreg changes the numbers of vfs, which is missing")
     return options
@@ -230,31 +242,84 @@ def _late_loads(body):
     body._nodes = order + pending
 
 
-def _gated_hints(loop, hint, distance, per_line):
-    """pfg: the loop's loads printed without their hint (loadA), their hints in one block at the top of the body"""
+def _early_stores(body):
+    """early: each store (with the conditional cache-line zeroing printed before it, if any) just after the last
+    statement it needs; unchanged if the body holds anything else"""
+    from pystencils import astnodes as ast
+    from pystencils.typing import VectorMemoryAccess
+    units, pending = [], []  # (nodes, store or None)
+    for node in body.args:
+        if isinstance(node, ast.Conditional):  # cachelineZero before a store (pystencils' nontemporal stores)
+            pending.append(node)
+            continue
+        if not isinstance(node, ast.SympyAssignment):
+            return
+        store = isinstance(node.lhs, VectorMemoryAccess)
+        if pending and not store:
+            return
+        units.append((pending + [node], node if store else None))
+        pending = []
+    if pending:
+        return
+    defined, last_load = {}, {}
+    for i, (_, store) in enumerate(units):
+        node = units[i][0][-1]
+        if store is None and isinstance(node.lhs, sp.Symbol):
+            defined[node.lhs.name] = i
+        for load in _reads(node):
+            last_load[load.args[0].field.name] = i
+    after = {}
+    for i, (nodes, store) in enumerate(units):
+        if store is not None:
+            used = {s.name for s in store.rhs.atoms(sp.Symbol) | store.lhs.atoms(sp.Symbol)}
+            needs = [defined[n] for n in used if n in defined] + [last_load.get(store.lhs.args[0].field.name, -1)]
+            after.setdefault(max(needs), []).extend(nodes)
+    order = list(after.get(-1, []))
+    for i, (nodes, store) in enumerate(units):
+        if store is None:
+            order += nodes + after.get(i, [])
+    body._nodes = order
+
+
+def _gated_hints(loop, hint, distance, per_line, row=False):
+    """pfg: the loop's loads printed without their hint (loadA), their hints in one block at the top of the body;
+    row (pfr): at the row's last line the next row's first line instead"""
     from pystencils import astnodes as ast
     from pystencils.backends.cbackend import CustomCodeNode, CustomSympyPrinter
-    from pystencils.typing import VectorMemoryAccess
-    printer, replace, calls, symbols = CustomSympyPrinter(), {}, [], set()
+    from pystencils.typing import VectorMemoryAccess, get_next_parent_of_type
+    printer, replace, calls, nexts, symbols = CustomSympyPrinter(), {}, [], [], set()
+    counter = loop.loop_counter_symbol
+    outer = get_next_parent_of_type(loop, ast.LoopOverCoordinate) if row else None
     for node in loop.body.args:
         for load in _reads(node):
             if load not in replace:
-                replace[load] = VectorMemoryAccess(load.args[0], load.args[1], True, *load.args[3:])
-                call = f"{hint}_read(& {printer.doprint(load.args[0])}, {distance});"
+                access = load.args[0]
+                replace[load] = VectorMemoryAccess(access, load.args[1], True, *load.args[3:])
+                call = f"{hint}_read(& {printer.doprint(access)}, {distance});"
                 if call not in calls:
                     calls.append(call)
-                symbols |= load.args[0].atoms(sp.Symbol)
+                    if outer is not None:  # the same element of the next row: counter at its start, outer + step
+                        index = access.args[1]
+                        step = sp.diff(index, outer.loop_counter_symbol) * outer.step
+                        nexts.append(f"{hint}_read(& {printer.doprint(access.base.label)}[{printer.doprint(index.subs(counter, loop.start))} + {printer.doprint(step)}], 0);")
+                symbols |= access.atoms(sp.Symbol)
     for node in loop.body.args:
         if isinstance(node, ast.SympyAssignment):
             node.rhs = node.rhs.xreplace(replace)
-    counter = loop.loop_counter_symbol.name
-    code = f"if (({counter} & {per_line - 1}) == 0)\n{{\n" + "".join(f"   {c}\n" for c in calls) + "}"
+    gate = f"if (({counter.name} & {per_line - 1}) == 0)\n{{\n"
+    if outer is None:
+        code = gate + "".join(f"   {c}\n" for c in calls) + "}"
+    else:
+        code = (gate + f"   if ({counter.name} + {per_line} < {printer.doprint(loop.stop)})\n   {{\n"
+                + "".join(f"      {c}\n" for c in calls) + "   }\n   else\n   {\n"
+                + "".join(f"      {c}\n" for c in nexts) + "   }\n}")
+        symbols |= outer.loop_counter_symbol.atoms(sp.Symbol) | sp.sympify(loop.stop).atoms(sp.Symbol)
     loop.body.insert_front(CustomCodeNode(code, symbols, set()))
 
 
 class _LoopTransform:
-    """the vectorizer's hook (cpu/vectorization.py): pfg for loops whose loads all read their own cell, late for
-    loops that read neighbours. Equal when its settings are (pystencils_walberla requires the instruction sets of a
+    """the vectorizer's hook (cpu/vectorization.py): early and pfg for loops whose loads all read their own cell,
+    late for loops that read neighbours. Equal when its settings are (pystencils_walberla requires the instruction sets of a
     kernel family, e.g. the AA even and odd kernels, to be equal)."""
 
     def __init__(self, options, hint, per_line):
@@ -272,9 +337,12 @@ class _LoopTransform:
         if not reads:
             return
         own_cell = all(all(o == 0 for o in load.args[0].offsets) for load in reads)
-        if own_cell and self.options['pfg']:
-            _gated_hints(loop, self.hint, self.options['prefetch'], self.per_line)
-        elif not own_cell and self.options['late']:
+        if own_cell:
+            if self.options['early']:
+                _early_stores(loop.body)
+            if self.options['pfg']:
+                _gated_hints(loop, self.hint, self.options['prefetch'], self.per_line, row=self.options['pfr'])
+        elif self.options['late']:
             _late_loads(loop.body)
 
 
@@ -314,7 +382,7 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     for key in ('loadU', 'loadA', 'loadS', 'sqrt', 'abs', 'blendv'):
         if key in result:
             result[key] = f'(({vector})({result[key]}))'
-    if options['pfg'] or options['late']:
+    if options['pfg'] or options['late'] or options['early']:
         per_line = 64 // {'float': 4, 'double': 8}[data_type]  # elements in a 64-byte cache line
         result['loop_transform'] = _LoopTransform(options, 'rvv_our2_prefetch', per_line)
     for key in ('makeVecConstInt', 'makeVecIndex', '+int'):
