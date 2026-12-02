@@ -47,6 +47,14 @@ and integer index vectors. They are ``rvv.our1``'s templates for ``vls<N>[-pf<D>
 fixed-size types (GCC converts between the two kinds of type implicitly in the other direction); ``pf<D>`` is
 ``rvv.our1``'s prefetch.
 
+Numbers a build can change without a new code generation (``rvv_our2_tune.h``, docs/notes15 A04): the generated code
+writes them as macros whose defaults are its own values, set with ``-D`` on the kernel files: ``RVV_OUR2_PF_DISTANCE``
+(the bytes ahead of the hints of ``pfl``/``pfo``, written ``RVV_OUR2_PF(D)``: D unless the macro is set; ``pfr``'s row
+test follows it), ``RVV_OUR2_PF_INTENT`` (``pfo``'s hints before loads, 1 read, 3 write), ``RVV_OUR2_LINE_BYTES`` and
+``RVV_OUR2_GATE_PHASE`` (``pfg``: one block of hints per line, at that vector iteration of the line) and
+``RVV_OUR2_UNROLL`` (``#pragma GCC unroll`` before every vector loop; none by default). With no macro set, the code
+compiles as before the macros existed. ``rvv.our1``'s prefetch (``pf<D>`` alone) keeps its number.
+
 Compile with ``-march=rv64gcv_zvl<N>b -mrvv-vector-bits=zvl``: the compiler then takes VLEN to be exactly N, so the
 code is correct only on hardware whose VLEN is N (``rvv.our1-vls<N>``: at least N). ``rvv_our2_vls<N>.h`` refuses
 another fixed VLEN; without the flag the vector types are incomplete and a kernel does not compile (``rvv_our2.h``).
@@ -281,50 +289,60 @@ def _early_stores(body):
     body._nodes = order
 
 
-def _gated_hints(loop, hint, distance, per_line, row=False):
-    """pfg: the loop's loads printed without their hint (loadA), their hints in one block at the top of the body;
-    row (pfr): at the row's last line the next row's first line instead"""
+def _gated_hints(loop, hint, distance, element, row=False):
+    """pfg: the loop's loads printed without their hint (loadA), their hints in one block at the top of the body, run
+    once per line (RVV_OUR2_LINE_BYTES, at its vector iteration RVV_OUR2_GATE_PHASE); row (pfr): a hint that would
+    go past the row hints the next row instead: for a distance up to one line its first line, beyond one line the
+    line the hint would have reached (chosen by the preprocessor, so that the default is the code without macros)"""
     from pystencils import astnodes as ast
     from pystencils.backends.cbackend import CustomCodeNode, CustomSympyPrinter
     from pystencils.typing import VectorMemoryAccess, get_next_parent_of_type
-    printer, replace, calls, nexts, symbols = CustomSympyPrinter(), {}, [], [], set()
+    printer, replace, calls, nexts, beyond, symbols = CustomSympyPrinter(), {}, [], [], [], set()
     counter = loop.loop_counter_symbol
+    stop = printer.doprint(loop.stop)
+    ahead = f"RVV_OUR2_PF({distance}) / {element}"  # the hint's distance in elements
     outer = get_next_parent_of_type(loop, ast.LoopOverCoordinate) if row else None
     for node in loop.body.args:
         for load in _reads(node):
             if load not in replace:
                 access = load.args[0]
                 replace[load] = VectorMemoryAccess(access, load.args[1], True, *load.args[3:])
-                call = f"{hint}_read(& {printer.doprint(access)}, {distance});"
+                call = f"{hint}_read(& {printer.doprint(access)}, RVV_OUR2_PF({distance}));"
                 if call not in calls:
                     calls.append(call)
                     if outer is not None:  # the same element of the next row: counter at its start, outer + step
                         index = access.args[1]
                         step = sp.diff(index, outer.loop_counter_symbol) * outer.step
-                        nexts.append(f"{hint}_read(& {printer.doprint(access.base.label)}[{printer.doprint(index.subs(counter, loop.start))} + {printer.doprint(step)}], 0);")
+                        first = f"{printer.doprint(access.base.label)}[{printer.doprint(index.subs(counter, loop.start))} + {printer.doprint(step)}"
+                        nexts.append(f"{hint}_read(& {first}], 0);")
+                        beyond.append(f"{hint}_read(& {first} + {counter.name} + {ahead} - ({stop})], 0);")
                 symbols |= access.atoms(sp.Symbol)
     for node in loop.body.args:
         if isinstance(node, ast.SympyAssignment):
             node.rhs = node.rhs.xreplace(replace)
-    gate = f"if (({counter.name} & {per_line - 1}) == 0)\n{{\n"
+    gate = (f"if (({counter.name} & (RVV_OUR2_LINE_BYTES / {element} - 1)) == RVV_OUR2_GATE_PHASE * "
+            f"{printer.doprint(loop.step)})\n{{\n")
     if outer is None:
         code = gate + "".join(f"   {c}\n" for c in calls) + "}"
     else:
-        code = (gate + f"   if ({counter.name} + {per_line} < {printer.doprint(loop.stop)})\n   {{\n"
+        code = (gate + f"   if ({counter.name} + {ahead} < {stop})\n   {{\n"
                 + "".join(f"      {c}\n" for c in calls) + "   }\n   else\n   {\n"
-                + "".join(f"      {c}\n" for c in nexts) + "   }\n}")
+                + f"#if RVV_OUR2_PF({distance}) <= RVV_OUR2_LINE_BYTES\n"
+                + "".join(f"      {c}\n" for c in nexts) + "#else\n"
+                + "".join(f"      {c}\n" for c in beyond) + "#endif\n   }\n}")
         symbols |= outer.loop_counter_symbol.atoms(sp.Symbol) | sp.sympify(loop.stop).atoms(sp.Symbol)
     loop.body.insert_front(CustomCodeNode(code, symbols, set()))
 
 
 class _LoopTransform:
-    """the vectorizer's hook (cpu/vectorization.py): early and pfg for loops whose loads all read their own cell,
-    late for loops that read neighbours. Equal when its settings are (pystencils_walberla requires the instruction sets of a
-    kernel family, e.g. the AA even and odd kernels, to be equal)."""
+    """the vectorizer's hook (cpu/vectorization.py): the unroll macro's line before every vector loop; early and pfg
+    for loops whose loads all read their own cell, late for loops that read neighbours. Equal when its settings are
+    (pystencils_walberla requires the instruction sets of a kernel family, e.g. the AA even and odd kernels, to be
+    equal)."""
 
-    def __init__(self, options, hint, per_line):
-        self.options, self.hint, self.per_line = options, hint, per_line
-        self.key = (tuple(sorted(options.items())), hint, per_line)
+    def __init__(self, options, hint, element):
+        self.options, self.hint, self.element = options, hint, element
+        self.key = (tuple(sorted(options.items())), hint, element)
 
     def __eq__(self, other):
         return isinstance(other, _LoopTransform) and self.key == other.key
@@ -333,6 +351,7 @@ class _LoopTransform:
         return hash(self.key)
 
     def __call__(self, loop):
+        loop.prefix_lines.append("RVV_OUR2_UNROLL_LOOP")  # rvv_our2_tune.h: _Pragma("GCC unroll N") or nothing
         reads = [load for node in loop.body.args for load in _reads(node)]
         if not reads:
             return
@@ -341,7 +360,7 @@ class _LoopTransform:
             if self.options['early']:
                 _early_stores(loop.body)
             if self.options['pfg']:
-                _gated_hints(loop, self.hint, self.options['prefetch'], self.per_line, row=self.options['pfr'])
+                _gated_hints(loop, self.hint, self.options['prefetch'], self.element, row=self.options['pfr'])
         elif self.options['late']:
             _late_loads(loop.body)
 
@@ -357,11 +376,12 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     if own_hints:
         hint = 'rvv_our2_prefetch' if options['pfo'] else 'rvv_our1_prefetch'
         for key in ('loadU', 'loadS'):
-            result[key] = f'({hint}_read({{0}}, {distance}), {result[key]})'
+            result[key] = f'({hint}_read({{0}}, RVV_OUR2_PF({distance})), {result[key]})'
         if not options['pfl']:
             for key in ('storeU', 'storeS', 'maskStoreU', 'maskStoreS'):
-                result[key] = f'({hint}_write({{0}}, {distance}), {result[key]})'
+                result[key] = f'({hint}_write({{0}}, RVV_OUR2_PF({distance})), {result[key]})'
         result['headers'].append(f'"{hint}.h"')
+    result['headers'].append('"rvv_our2_tune.h"')
 
     types = {'float': 'rvv_our2_f32', 'double': 'rvv_our2_f64', 'int': 'rvv_our2_i32'}
     vector, integer = types[data_type], types['int']
@@ -382,9 +402,8 @@ def get_vector_instruction_set_riscv_our2(data_type='double', instruction_set='r
     for key in ('loadU', 'loadA', 'loadS', 'sqrt', 'abs', 'blendv'):
         if key in result:
             result[key] = f'(({vector})({result[key]}))'
-    if options['pfg'] or options['late'] or options['early']:
-        per_line = 64 // {'float': 4, 'double': 8}[data_type]  # elements in a 64-byte cache line
-        result['loop_transform'] = _LoopTransform(options, 'rvv_our2_prefetch', per_line)
+    element = {'float': 4, 'double': 8}[data_type]  # bytes; the line is RVV_OUR2_LINE_BYTES
+    result['loop_transform'] = _LoopTransform(options, 'rvv_our2_prefetch', element)
     for key in ('makeVecConstInt', 'makeVecIndex', '+int'):
         result[key] = f'(({integer})({result[key]}))'
     result.update(types)

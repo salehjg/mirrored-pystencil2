@@ -149,9 +149,7 @@ CASES = [(isa, "-march=rv64gcv", vlen) for isa in VLA for vlen in (128, 256, 512
                                   "-early", "-pf64-pfl-pfo-pfg-pfr-late-early-vfs-kreg")]
 
 
-@pytest.mark.parametrize("instruction_set, march, vlen", CASES)
-def test_kernels_under_qemu(tmp_path, instruction_set, march, vlen):
-    got = run(program(instruction_set), march, vlen, tmp_path / "kernels")
+def same_as_host(got):
     for name in kernels():
         for param, expected in host_reference(name).items():
             actual = np.array([got[(name, param)][i] for i in range(expected.size)], dtype=expected.dtype)
@@ -160,6 +158,11 @@ def test_kernels_under_qemu(tmp_path, instruction_set, march, vlen):
             rtol = 1e-12 if expected.dtype == np.float64 else 1e-5
             np.testing.assert_array_equal(actual == SENTINEL, expected == SENTINEL, err_msg=f"{name} {param}")
             np.testing.assert_allclose(actual, expected, rtol=rtol, atol=1e-12, err_msg=f"{name} {param}")
+
+
+@pytest.mark.parametrize("instruction_set, march, vlen", CASES)
+def test_kernels_under_qemu(tmp_path, instruction_set, march, vlen):
+    same_as_host(run(program(instruction_set), march, vlen, tmp_path / "kernels"))
 
 
 def test_our1_without_options_is_lgcy():
@@ -231,10 +234,12 @@ def test_our2_pfg_late():
     without hints; a loop that reads neighbours keeps a hint per load. late: a load just before its first user."""
     iset = "rvv.our2-vls128-pf64-pfl-pfo-pfg-late"
     own = ps.get_code_str(create("own32", iset))
-    assert "& 15) == 0)" in own  # float32: 16 elements in a 64-byte line (the inner loop's counter: ctr_1 in 2D)
+    # float32: RVV_OUR2_LINE_BYTES / 4 elements in a line, at its vector iteration RVV_OUR2_GATE_PHASE (4 lanes; the
+    # inner loop's counter: ctr_1 in 2D)
+    assert "if ((ctr_1 & (RVV_OUR2_LINE_BYTES / 4 - 1)) == RVV_OUR2_GATE_PHASE * 4)" in own
     assert own.count("rvv_our2_prefetch_read(") == 1 and "(rvv_our2_prefetch_read(" not in own
     nbr = ps.get_code_str(create("stencil64", iset))
-    assert "& 7) == 0)" not in nbr and "(rvv_our2_prefetch_read(" in nbr
+    assert "RVV_OUR2_GATE_PHASE" not in nbr and "(rvv_our2_prefetch_read(" in nbr
     x, y, z = sp.symbols("x y z")
     a, b = ps.fields(f"a, b: float64[{SHAPE[0]}, {SHAPE[1]}]")
     asg = [ps.Assignment(x, a[0, 1]), ps.Assignment(y, a[0, -1]), ps.Assignment(z, 3 * x),
@@ -247,12 +252,15 @@ def test_our2_pfg_late():
 
 
 def test_our2_pfr_early():
-    """pfr: the gathered hints stay in the row, at its last line the next row's first line (the outer counter + 1,
-    the inner at its start, distance 0). early: a store just after the statements it needs, in own-cell loops only."""
+    """pfr: the gathered hints stay in the row; a hint that would go past it hints the next row (the outer counter
+    + 1, the inner at its start, distance 0): its first line for a distance up to a line, beyond that the line the
+    hint would have reached. early: a store just after the statements it needs, in own-cell loops only."""
     code = ps.get_code_str(create("own32", "rvv.our2-vls128-pf64-pfl-pfo-pfg-pfr"))
-    assert "if (ctr_1 + 16 < 68)" in code  # float32, 71 per row: the vector loop ends at 68
-    assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + ctr_1], 64);" in code
+    assert "if (ctr_1 + RVV_OUR2_PF(64) / 4 < 68)" in code  # float32, 71 per row: the vector loop ends at 68
+    assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + ctr_1], RVV_OUR2_PF(64));" in code
+    assert "#if RVV_OUR2_PF(64) <= RVV_OUR2_LINE_BYTES" in code
     assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + 71], 0);" in code
+    assert "rvv_our2_prefetch_read(& _data_s[71*ctr_0 + 71 + ctr_1 + RVV_OUR2_PF(64) / 4 - (68)], 0);" in code
     early = ps.get_code_str(create("early32", "rvv.our2-vls128-early"))
     vector = early[early.index("+= 4)"):]
     assert vector.index("__riscv_vse32_v_f32m1(&_data_u") < vector.index("const rvv_our2_f32 v")
@@ -261,6 +269,29 @@ def test_our2_pfr_early():
     assert vector.index("__riscv_vse32_v_f32m1(&_data_u") > vector.index("const rvv_our2_f32 v")
     nbr = ps.get_code_str(create("stencil32", "rvv.our2-vls128-early"))  # reads neighbours: unchanged
     assert nbr == ps.get_code_str(create("stencil32", "rvv.our2-vls128"))
+
+
+def test_our2_macros(tmp_path):
+    """rvv_our2_tune.h: the numbers as macros, every kernel includes it and has the unroll line before its vector
+    loop. Other values compute the same results (they move hints and unroll), also a distance beyond one line with
+    pfr; illegal values stop the compile with the header's message."""
+    code = ps.get_code_str(create("stencil32", "rvv.our2-vls128"))
+    assert "RVV_OUR2_UNROLL_LOOP\n" in code and '"rvv_our2_tune.h"' in get_headers(create("stencil32", "rvv.our2-vls128"))
+    for n in (128, 256):
+        iset = f"rvv.our2-vls{n}-pf64-pfl-pfo-pfg-pfr-late-early-vfs-kreg"
+        march = f"-march=rv64gcv_zvl{n}b -mrvv-vector-bits=zvl"
+        for defines in ("-DRVV_OUR2_PF_DISTANCE=128 -DRVV_OUR2_GATE_PHASE=1 -DRVV_OUR2_PF_INTENT=3 -DRVV_OUR2_UNROLL=2",
+                        "-DRVV_OUR2_PF_DISTANCE=192 -DRVV_OUR2_LINE_BYTES=128 -DRVV_OUR2_UNROLL=4"):
+            same_as_host(run(program(iset), f"{march} {defines}", n, tmp_path / "kernels"))
+    source = program("rvv.our2-vls128-pf64-pfl-pfo-pfg-pfr")
+    for define, message in (("RVV_OUR2_PF_DISTANCE=40", "a multiple of 32"), ("RVV_OUR2_PF_DISTANCE=2048", "a multiple of 32"),
+                            ("RVV_OUR2_PF_INTENT=2", "1 (prefetch.r) or 3"), ("RVV_OUR2_LINE_BYTES=48", "a power of two"),
+                            ("RVV_OUR2_LINE_BYTES=8", "at least one vector"), ("RVV_OUR2_GATE_PHASE=4", "line's vector iterations"),
+                            ("RVV_OUR2_UNROLL=0", "at least 1")):
+        cmd = [CXX, "-std=c++17", "-march=rv64gcv_zvl128b", "-mrvv-vector-bits=zvl", f"-D{define}",
+               f"-I{get_pystencils_include_path()}", "-x", "c++", "-", "-S", "-o", str(tmp_path / "x.s")]
+        built = subprocess.run(cmd, input=source, capture_output=True, text=True)
+        assert built.returncode != 0 and message in built.stderr, define
 
 
 def test_our2_names():
